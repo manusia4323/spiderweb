@@ -1,8 +1,10 @@
 mod config;
 mod db;
+mod slm_client;
 
 use config::AppConfig;
 use db::Db;
+use slm_client::{fallback_news_graph_extract, fallback_query_expansion, SlmClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -46,5 +48,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("articles count: {}", db.count_articles()?);
     println!("DB test passed");
+
+    let slm = SlmClient::new(&cfg.slm_base_url, cfg.slm_timeout_secs);
+    println!("SLM health: {}", slm.check_health().await);
+
+    let (query_expansion, query_used_fallback) = slm.query_expansion_or_fallback("epstein").await;
+    println!(
+        "Query expansion (fallback={}): {}",
+        query_used_fallback,
+        serde_json::to_string_pretty(&query_expansion)?
+    );
+
+    let (news_extract, news_used_fallback) = slm
+        .news_graph_extract_or_fallback("Korupsi di Kementerian", "Tersangka korupsi ditangkap KPK")
+        .await;
+    println!(
+        "News graph extract (fallback={}): {}",
+        news_used_fallback,
+        serde_json::to_string_pretty(&news_extract)?
+    );
+
+    println!(
+        "Fallback query expansion: {}",
+        serde_json::to_string_pretty(&fallback_query_expansion("test"))?
+    );
+    println!(
+        "Fallback news graph extract: {}",
+        serde_json::to_string_pretty(&fallback_news_graph_extract(
+            "investasi",
+            "penyerapan tenaga kerja"
+        ))?
+    );
+    println!("SLM test passed");
     Ok(())
 }
