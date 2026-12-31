@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Data & runtime
+/data/
+*.db
+*.db-wal
+*.db-shm
+replay_buffer.jsonl
+
+# Model (tidak masuk git)
+/models/
+*.gguf
+
+# Env & secret
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
