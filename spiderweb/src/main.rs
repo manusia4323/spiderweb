@@ -1,8 +1,10 @@
 mod config;
+mod crawler;
 mod db;
 mod slm_client;
 
 use config::AppConfig;
+use crawler::{build_rss_urls, canonicalize_url, compute_simhash, crawl, is_ssrf_safe};
 use db::Db;
 use slm_client::{fallback_news_graph_extract, fallback_query_expansion, SlmClient};
 
@@ -80,5 +82,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))?
     );
     println!("SLM test passed");
+
+    let national_urls = build_rss_urls("epstein", false, &[]);
+    println!("Crawler national URL count: {}", national_urls.len());
+    let custom_sources = vec!["theguardian.com".to_string()];
+    let global_urls = build_rss_urls("epstein", true, &custom_sources);
+    println!("Crawler global + custom URL count: {}", global_urls.len());
+    println!(
+        "SSRF loopback safe: {}",
+        is_ssrf_safe("http://127.0.0.1:8080")
+    );
+    println!(
+        "SSRF Tempo safe: {}",
+        is_ssrf_safe("https://rss.tempo.co/nasional")
+    );
+    println!(
+        "Canonical URL: {}",
+        canonicalize_url("https://example.com/news?utm_source=fb&fbclid=abc&id=123")
+    );
+    println!(
+        "SimHash: {}",
+        compute_simhash("judul berita", "snippet berita")
+    );
+
+    let crawl_result = crawl("epstein", false, &[], &cfg).await;
+    println!(
+        "Crawl result: total_fetched={}, total_unique={}, feeds_succeeded={}, feeds_failed={}",
+        crawl_result.total_fetched,
+        crawl_result.total_unique,
+        crawl_result.feeds_succeeded,
+        crawl_result.feeds_failed
+    );
+    println!("Crawler test passed");
     Ok(())
 }
