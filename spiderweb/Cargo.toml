@@ -1,0 +1,37 @@
+
+[package]
+name = "spiderweb-osint"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "spiderweb-osint"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.5", features = ["cors", "fs"] }
+tower = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = { version = "0.36", features = ["serialize"] }
+url = "2"
+blake3 = "1"
+simhash = "0.3"
+strsim = "0.11"
+petgraph = "0.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rust-embed = "8"
+mime_guess = "2"
+futures = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+dotenvy = "0.15"
+
+[dev-dependencies]
+wiremock = "0.6"
+tokio-test = "0.4"
