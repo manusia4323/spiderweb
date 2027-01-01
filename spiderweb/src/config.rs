@@ -24,7 +24,10 @@ impl AppConfig {
         Self {
             bind_addr: env_or("SPIDERWEB_BIND_ADDR", "0.0.0.0:3000"),
             sqlite_path: env_or("SPIDERWEB_SQLITE_PATH", "data/spiderweb.db"),
-            replay_buffer_path: env_or("SPIDERWEB_REPLAY_BUFFER_PATH", "data/replay_buffer.jsonl"),
+            replay_buffer_path: env_or(
+                "SPIDERWEB_REPLAY_BUFFER_PATH",
+                "data/replay_buffer.jsonl",
+            ),
             slm_base_url: env_or("SPIDERWEB_SLM_BASE_URL", "http://127.0.0.1:8080"),
             slm_max_concurrency: env_parse("SPIDERWEB_SLM_MAX_CONCURRENCY", 3),
             slm_timeout_secs: env_parse("SPIDERWEB_SLM_TIMEOUT_SECS", 15),
