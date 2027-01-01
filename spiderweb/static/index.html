@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0f14">
+  <title>Spiderweb OSINT</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/vendor/vis-network.min.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Spiderweb OSINT beranda"><span class="brand-mark">✳</span><span>SPIDERWEB <small>OSINT GRAPH</small></span></a>
+    <form id="search-form" class="search-form">
+      <label class="sr-only" for="query">Cari topik</label>
+      <input id="query" name="query" type="search" placeholder="Cari topik, entitas, atau peristiwa…" autocomplete="off" required>
+      <label class="global-toggle"><input id="global-sources" type="checkbox"><span class="toggle-ui" aria-hidden="true"></span><span>Sumber Global</span></label>
+      <button class="button button-primary" id="search-button" type="submit"><span aria-hidden="true">⌕</span> Cari</button>
+      <button class="button button-quiet" id="sources-toggle" type="button" aria-expanded="false" aria-controls="sources-drawer">＋ Tambah Sumber</button>
+    </form>
+  </header>
+
+  <section class="sources-drawer" id="sources-drawer" hidden>
+    <div class="drawer-inner">
+      <div><p class="eyebrow">PREFERENSI PENCARIAN</p><h2>Sumber kustom</h2><p class="muted">Tambahkan domain atau URL feed untuk ikut disertakan pada pencarian.</p></div>
+      <form id="source-form" class="source-form"><label class="sr-only" for="source-input">URL atau domain sumber</label><input id="source-input" type="text" placeholder="contoh: example.com atau https://…" autocomplete="url"><button class="button button-primary" type="submit">Tambah</button></form>
+      <ul id="source-list" class="source-list" aria-live="polite"></ul>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="graph-panel" aria-label="Grafik investigasi">
+      <div class="graph-heading"><div><p class="eyebrow">PETA KETERKAITAN</p><h1 id="graph-title">Ruang investigasi</h1></div><div class="graph-meta"><span class="live-dot"></span><span id="stream-label">Siap mencari</span></div></div>
+      <div id="graph" role="img" aria-label="Grafik jaringan artikel, topik, organisasi, dan kasus"></div>
+      <div class="graph-legend"><span><i class="legend-dot engine"></i>Engine</span><span><i class="legend-dot topic"></i>Topik</span><span><i class="legend-dot article"></i>Artikel</span><span><i class="legend-dot org"></i>Organisasi</span><span><i class="legend-dot case"></i>Kasus</span></div>
+    </section>
+
+    <aside class="inspector" aria-label="Panel inspektor">
+      <div class="inspector-heading"><div><p class="eyebrow">ANALISIS</p><h2>Inspektor</h2></div><button id="inspector-collapse" class="icon-button" type="button" aria-label="Tutup panel inspektor" title="Tutup panel">›</button></div>
+      <section class="inspector-section balance-section"><div class="section-heading"><h3>Distribusi narasi</h3><span id="article-count" class="count-pill">0 artikel</span></div><div class="balance-numbers"><div><strong id="contrib-value">0%</strong><span>Kontribusi</span></div><div class="balance-total">vs</div><div class="align-right"><strong id="conflict-value">0%</strong><span>Konflik</span></div></div><div class="stacked-bar" role="img" aria-label="Persentase kontribusi dan konflik"><span id="contrib-bar" class="bar-contrib"></span><span id="conflict-bar" class="bar-conflict"></span></div></section>
+      <section class="inspector-section keyword-section"><h3>Kata kunci</h3>
+        <details class="keyword-accordion" id="good-keywords"><summary><span class="keyword-icon good">↗</span><span>Kata Kunci Baik<small>KONTRIBUSI</small></span><span id="good-count" class="count-pill">0</span></summary><ul id="good-list" class="keyword-list"></ul></details>
+        <details class="keyword-accordion" id="bad-keywords"><summary><span class="keyword-icon bad">↘</span><span>Kata Kunci Buruk<small>KONFLIK</small></span><span id="bad-count" class="count-pill">0</span></summary><ul id="bad-list" class="keyword-list"></ul></details>
+      </section>
+      <section class="inspector-section detail-section"><div class="section-heading"><h3>Detail pilihan</h3><span id="selection-kind" class="muted small">Pilih node</span></div><div id="node-detail" class="empty-detail"><span class="detail-orbit">◎</span><p>Pilih node artikel pada grafik untuk melihat ringkasan analisisnya.</p></div></section>
+    </aside>
+    <button id="inspector-open" class="inspector-open button button-quiet" type="button" hidden>Inspektor ›</button>
+  </main>
+  <footer class="statusbar"><div><span class="status-indicator" id="sqlite-indicator"></span><span id="sqlite-status">SQLite: memeriksa…</span><span class="status-separator">·</span><span class="status-indicator" id="slm-indicator"></span><span id="slm-status">SLM: memeriksa…</span></div><div><span id="graph-counts">0 node · 0 edge</span><span class="status-separator">·</span><span>Spiderweb OSINT</span></div></footer>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

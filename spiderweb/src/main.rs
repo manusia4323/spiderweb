@@ -94,6 +94,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/style.css", get(style_asset))
+        .route("/app.js", get(app_asset))
         .route("/vendor/*path", get(vendor_asset))
         .route("/api/search/stream", post(search_stream))
         .route("/api/calibrate", post(calibrate))
@@ -113,6 +115,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn index() -> Response {
     embedded_asset("index.html")
+}
+
+async fn style_asset() -> Response {
+    embedded_asset("style.css")
+}
+
+async fn app_asset() -> Response {
+    embedded_asset("app.js")
 }
 
 async fn vendor_asset(Path(path): Path<String>) -> Response {
