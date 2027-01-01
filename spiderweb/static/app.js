@@ -46,7 +46,17 @@
   function renderSources() { els.sourceList.replaceChildren(...getSources().map((source, index) => { const li = document.createElement('li'); li.className = 'source-item'; li.innerHTML = `<span>${escapeHtml(source)}</span><button type="button" aria-label="Hapus ${escapeHtml(source)}" data-source-index="${index}">×</button>`; return li; })); }
   function addSource(value) { const source = value.trim(); if (!source) return; const sources = getSources(); if (!sources.includes(source)) { sources.push(source); saveSources(sources); } els.sourceInput.value = ''; }
 
-  function renderKeywordList(target, values, emptyText) { target.replaceChildren(); if (!values.length) { const empty = document.createElement('li'); empty.className = 'muted small'; empty.textContent = emptyText; target.append(empty); return; } values.sort((a, b) => b.score - a.score || a.term.localeCompare(b.term)).forEach(item => { const row = document.createElement('li'); row.className = 'keyword-row'; row.innerHTML = `<span>${escapeHtml(item.term)}</span><span class="keyword-score">${safeNumber(item.score)} / 100</span>`; target.append(row); }); }
+  function renderKeywordList(target, values, emptyText) { target.replaceChildren(); if (!values.length) { const empty = document.createElement('li'); empty.className = 'muted small'; empty.textContent = emptyText; target.append(empty); return; } values.sort((a, b) => safeNumber(b.score) - safeNumber(a.score) || a.term.localeCompare(b.term)).forEach(item => { const row = document.createElement('li'); row.className = 'keyword-row'; const score = item.score == null ? 'n/a' : `${safeNumber(item.score)} / 100`; row.innerHTML = `<span>${escapeHtml(item.term)}</span><span class="keyword-score">${score}</span>`; target.append(row); }); }
+  function keywordEvidence(detail, node) {
+    if (detail?.keyword_evidence) return detail.keyword_evidence;
+    const keywords = Array.isArray(detail?.keywords) ? detail.keywords : Array.isArray(node?.keywords) ? node.keywords : [];
+    const fallback = keywords.map(term => ({ term, score: null }));
+    return String(detail?.stance || node?.stance || '').toUpperCase() === 'KONTRIBUSI'
+      ? { kontribusi_keywords: fallback, konflik_keywords: [] }
+      : String(detail?.stance || node?.stance || '').toUpperCase() === 'KONFLIK'
+        ? { kontribusi_keywords: [], konflik_keywords: fallback }
+        : { kontribusi_keywords: fallback, konflik_keywords: [] };
+  }
   function updateInspector(graph) {
     const articles = graph.nodes.filter(node => node.kind === 'article');
     const contrib = articles.reduce((sum, node) => sum + safeNumber(node.kontribusi_pct, 50) * Math.max(1, safeNumber(node.media_count, 1)), 0);
@@ -55,7 +65,7 @@
     const contribPct = Math.round(contrib / total * 100); const conflictPct = 100 - contribPct;
     els.contrib.textContent = `${contribPct}%`; els.conflict.textContent = `${conflictPct}%`; els.contribBar.style.width = `${contribPct}%`; els.conflictBar.style.width = `${conflictPct}%`; els.articleCount.textContent = `${articles.length} artikel`;
     const good = []; const bad = [];
-    articleDetails.forEach(detail => { (detail.keyword_evidence?.kontribusi_keywords || []).forEach(item => good.push(item)); (detail.keyword_evidence?.konflik_keywords || []).forEach(item => bad.push(item)); });
+    articleDetails.forEach((detail, id) => { const node = graph.nodes.find(item => item.id === id); const evidence = keywordEvidence(detail, node); (evidence.kontribusi_keywords || []).forEach(item => good.push(item)); (evidence.konflik_keywords || []).forEach(item => bad.push(item)); });
     const aggregate = values => Object.values(values.reduce((map, item) => { const term = String(item.term || '').trim(); if (term) map[term] = { term, score: Math.max(map[term]?.score || 0, safeNumber(item.score)) }; return map; }, {}));
     const goodValues = aggregate(good); const badValues = aggregate(bad); els.goodCount.textContent = goodValues.length; els.badCount.textContent = badValues.length; renderKeywordList(els.goodList, goodValues, 'Belum ada bukti kontribusi.'); renderKeywordList(els.badList, badValues, 'Belum ada bukti konflik.');
   }
@@ -64,7 +74,7 @@
     const node = currentGraph.nodes.find(item => item.id === id); if (!node) return;
     els.kind.textContent = node.kind.toUpperCase();
     if (node.kind !== 'article') { els.detail.innerHTML = `<div class="detail-card"><div class="detail-title">${escapeHtml(node.label)}</div><div class="detail-stats"><span class="stat-chip">${escapeHtml(node.kind)}</span><span class="stat-chip">${safeNumber(node.media_count)} media</span></div></div>`; return; }
-    const details = articleDetails.get(node.id) || {}; const good = (details.keyword_evidence?.kontribusi_keywords || []).map(item => escapeHtml(item.term)).join(', ') || '—'; const bad = (details.keyword_evidence?.konflik_keywords || []).map(item => escapeHtml(item.term)).join(', ') || '—';
+    const details = articleDetails.get(node.id) || {}; const evidence = keywordEvidence(details, node); const good = (evidence.kontribusi_keywords || []).map(item => escapeHtml(item.term)).join(', ') || '—'; const bad = (evidence.konflik_keywords || []).map(item => escapeHtml(item.term)).join(', ') || '—';
     els.detail.innerHTML = `<div class="detail-card"><div class="detail-title">${escapeHtml(node.label)}</div>${node.url ? `<a class="detail-url" href="${escapeHtml(node.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(node.url)}</a>` : ''}<div class="detail-stats"><span class="stat-chip">${escapeHtml(node.stance || 'NETRAL')}</span><span class="stat-chip">↗ ${safeNumber(node.kontribusi_pct)}%</span><span class="stat-chip">↘ ${safeNumber(node.konflik_pct)}%</span></div><div class="small muted">Baik: ${good}</div><div class="small muted">Buruk: ${bad}</div><form class="calibrate-form" data-news-id="${escapeHtml(node.id)}"><select aria-label="Koreksi stance"><option value="KONTRIBUSI">KONTRIBUSI</option><option value="KONFLIK">KONFLIK</option><option value="NETRAL">NETRAL</option></select><button type="submit">Koreksi</button></form></div>`;
   }
 
