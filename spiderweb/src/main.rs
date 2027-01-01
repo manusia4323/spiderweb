@@ -1,13 +1,15 @@
-    mod trace;
 mod config;
 mod crawler;
 mod db;
 mod slm_client;
+mod trace;
 
 use config::AppConfig;
-use crawler::{build_rss_urls, canonicalize_url, compute_simhash, crawl, is_ssrf_safe};
-use db::Db;
-use slm_client::{fallback_news_graph_extract, fallback_query_expansion, SlmClient};
+use crawler::crawl;
+use serde_json::json;
+use slm_client::SlmClient;
+use std::env;
+use trace::RunTrace;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,102 +20,235 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // Ambil query dari argumen CLI, fallback ke "jokowi memakan buah"
+    let query = env::args()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let query = if query.trim().is_empty() {
+        "jokowi memakan buah".to_string()
+    } else {
+        query.trim().to_string()
+    };
+
+    let global_sources = env::var("SPIDERWEB_GLOBAL_SOURCES")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+
     let cfg = AppConfig::from_env();
     println!("Config loaded successfully");
-    println!("  bind_addr: {}", cfg.bind_addr);
-    println!("  sqlite_path: {}", cfg.sqlite_path);
+    println!("  source_dir: {}", cfg.source_dir);
+    println!("  result_dir: {}", cfg.result_dir);
     println!("  slm_base_url: {}", cfg.slm_base_url);
-    println!("  max_articles: {}", cfg.max_articles_per_query);
-    println!("  tier1 domains: {}", config::TIER1_DOMAINS.len());
-    println!("  fallback lexicon: {}", config::FALLBACK_LEXICON.len());
+    println!("  global_sources: {}", global_sources);
+    println!("  query: {}\n", query);
 
     if let Some(parent) = std::path::Path::new(&cfg.sqlite_path).parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let db = Db::open(&cfg.sqlite_path)?;
+    let db = db::Db::open(&cfg.sqlite_path)?;
     println!("DB opened at: {}", cfg.sqlite_path);
-    let source_tiers_count: i64 =
-        db.conn
-            .query_row("SELECT COUNT(*) FROM source_tiers", [], |row| row.get(0))?;
-    println!("source_tiers count: {}", source_tiers_count);
-    println!(
-        "tier1 weight for kompas.com: {:.1}",
-        db.get_tier_weight("kompas.com")?
-    );
-    println!(
-        "tier2 weight for detik.com: {:.1}",
-        db.get_tier_weight("detik.com")?
-    );
-    println!(
-        "unknown domain weight: {}",
-        db.get_tier_weight("unknown.example")?
-    );
-    println!("articles count: {}", db.count_articles()?);
-    println!("DB test passed");
 
-    let slm = SlmClient::new(&cfg.slm_base_url, cfg.slm_timeout_secs);
-    println!("SLM health: {}", slm.check_health().await);
+   let slm = SlmClient::new(
+    &cfg.slm_base_url,
+    cfg.slm_timeout_secs,
+    &cfg.fallback_lexicon_path,
+);
+    let slm_online = slm.check_health().await;
+    println!("SLM health: {}\n", slm_online);
 
-    let (query_expansion, query_used_fallback) = slm.query_expansion_or_fallback("epstein").await;
-    println!(
-        "Query expansion (fallback={}): {}",
-        query_used_fallback,
-        serde_json::to_string_pretty(&query_expansion)?
-    );
+    // ── Buat run trace ──
+    let tr = RunTrace::new(&cfg.source_dir, &cfg.result_dir, &query);
+    println!("Run ID: {}", tr.run_id);
+    println!("Source dir: {}", tr.source_dir.display());
+    println!("Result dir: {}\n", tr.result_dir.display());
 
-    let (news_extract, news_used_fallback) = slm
-        .news_graph_extract_or_fallback("Korupsi di Kementerian", "Tersangka korupsi ditangkap KPK")
-        .await;
-    println!(
-        "News graph extract (fallback={}): {}",
-        news_used_fallback,
-        serde_json::to_string_pretty(&news_extract)?
+    tr.log("INFO", &format!("run started query=\"{}\" global={}", query, global_sources));
+
+    // ── 1. Query Expansion ──
+    tr.log("INFO", "calling SLM query_expansion_traced");
+    let (expansion, exp_trace) = slm.query_expansion_traced(&query).await;
+
+    tr.write_source("expansion.prompt.txt", &exp_trace.prompt);
+    tr.write_source("expansion.raw.txt", &exp_trace.raw_text);
+
+    let expansion_json = json!({
+        "query": query,
+        "used_fallback": exp_trace.used_fallback,
+        "duration_ms": exp_trace.duration_ms,
+        "error": exp_trace.error,
+        "parsed": expansion,
+    });
+    tr.write_source(
+        "expansion.json",
+        &serde_json::to_string_pretty(&expansion_json).unwrap_or_default(),
     );
 
-    println!(
-        "Fallback query expansion: {}",
-        serde_json::to_string_pretty(&fallback_query_expansion("test"))?
-    );
-    println!(
-        "Fallback news graph extract: {}",
-        serde_json::to_string_pretty(&fallback_news_graph_extract(
-            "investasi",
-            "penyerapan tenaga kerja"
-        ))?
-    );
-    println!("SLM test passed");
-
-    let national_urls = build_rss_urls("epstein", false, &[]);
-    println!("Crawler national URL count: {}", national_urls.len());
-    let custom_sources = vec!["theguardian.com".to_string()];
-    let global_urls = build_rss_urls("epstein", true, &custom_sources);
-    println!("Crawler global + custom URL count: {}", global_urls.len());
-    println!(
-        "SSRF loopback safe: {}",
-        is_ssrf_safe("http://127.0.0.1:8080")
-    );
-    println!(
-        "SSRF Tempo safe: {}",
-        is_ssrf_safe("https://rss.tempo.co/nasional")
-    );
-    println!(
-        "Canonical URL: {}",
-        canonicalize_url("https://example.com/news?utm_source=fb&fbclid=abc&id=123")
-    );
-    println!(
-        "SimHash: {}",
-        compute_simhash("judul berita", "snippet berita")
+    tr.log(
+        if exp_trace.used_fallback { "WARN" } else { "INFO" },
+        &format!(
+            "query_expansion done fallback={} duration_ms={} error={:?}",
+            exp_trace.used_fallback, exp_trace.duration_ms, exp_trace.error
+        ),
     );
 
-    let crawl_result = crawl("epstein", false, &[], &cfg).await;
+    println!("Query expansion (fallback={}):", exp_trace.used_fallback);
+    println!("{}\n", serde_json::to_string_pretty(&expansion)?);
+
+    // ── 2. Crawl ──
+    tr.log("INFO", "calling crawler::crawl");
+    let crawl_result = crawl(&query, global_sources, &[], &cfg).await;
+
+    let feeds_json: Vec<_> = crawl_result
+        .feed_status
+        .iter()
+        .map(|f| {
+            json!({
+                "url": f.url,
+                "ok": f.ok,
+                "error": f.error,
+                "duration_ms": f.duration_ms,
+                "articles_count": f.articles_count,
+            })
+        })
+        .collect();
+    tr.write_source(
+        "crawl_feeds.json",
+        &serde_json::to_string_pretty(&feeds_json).unwrap_or_default(),
+    );
+
+    // Simpan artikel mentah dengan ID N-001, N-002, ...
+    let raw_articles_json: Vec<_> = crawl_result
+        .articles
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            json!({
+                "id": format!("N-{:03}", i + 1),
+                "title": a.title,
+                "snippet": a.snippet,
+                "link": a.link,
+                "source_domain": a.source_domain,
+                "published_at": a.published_at,
+                "categories": a.categories,
+            })
+        })
+        .collect();
+    tr.write_source(
+        "articles_raw.json",
+        &serde_json::to_string_pretty(&raw_articles_json).unwrap_or_default(),
+    );
+
+    tr.log(
+        "INFO",
+        &format!(
+            "crawl done fetched={} unique={} succeeded={} failed={}",
+            crawl_result.total_fetched,
+            crawl_result.total_unique,
+            crawl_result.feeds_succeeded,
+            crawl_result.feeds_failed
+        ),
+    );
+
     println!(
-        "Crawl result: total_fetched={}, total_unique={}, feeds_succeeded={}, feeds_failed={}",
+        "Crawl: fetched={} unique={} feeds_ok={} feeds_fail={}\n",
         crawl_result.total_fetched,
         crawl_result.total_unique,
         crawl_result.feeds_succeeded,
         crawl_result.feeds_failed
     );
-    println!("Crawler test passed");
+
+    // ── 3. Ekstraksi per artikel ──
+    let mut final_articles = Vec::new();
+    let mut fallback_count = 0usize;
+
+    for (i, raw) in crawl_result.articles.iter().enumerate() {
+        let article_id = format!("N-{:03}", i + 1);
+        tr.log(
+            "INFO",
+            &format!("SLM news_graph_extract_traced {} ({})", article_id, raw.link),
+        );
+
+        let (extract, trc) = slm
+            .news_graph_extract_traced(&raw.title, &raw.snippet)
+            .await;
+
+        tr.write_article_trace(&article_id, "prompt.txt", &trc.prompt);
+        tr.write_article_trace(&article_id, "raw.txt", &trc.raw_text);
+
+        let trace_json = json!({
+            "article_id": article_id,
+            "title": raw.title,
+            "link": raw.link,
+            "used_fallback": trc.used_fallback,
+            "duration_ms": trc.duration_ms,
+            "error": trc.error,
+            "parsed": extract,
+        });
+        tr.write_article_trace(
+            &article_id,
+            "json",
+            &serde_json::to_string_pretty(&trace_json).unwrap_or_default(),
+        );
+
+        if trc.used_fallback {
+            fallback_count += 1;
+            tr.write_article_trace(
+                &article_id,
+                "fallback.txt",
+                &format!(
+                    "used_fallback=true\nerror={:?}\nduration_ms={}\n",
+                    trc.error, trc.duration_ms
+                ),
+            );
+            tr.log(
+                "WARN",
+                &format!(
+                    "{} fallback used: {:?}",
+                    article_id, trc.error
+                ),
+            );
+        }
+
+        final_articles.push(json!({
+            "id": article_id,
+            "title": raw.title,
+            "url": raw.link,
+            "source_domain": raw.source_domain,
+            "published_at": raw.published_at,
+            "used_fallback": trc.used_fallback,
+            "extract": extract,
+        }));
+    }
+
+    // ── 4. Tulis result ──
+    tr.write_result(
+        "articles.json",
+        &serde_json::to_string_pretty(&final_articles).unwrap_or_default(),
+    );
+
+    let summary = json!({
+        "run_id": tr.run_id,
+        "query": query,
+        "slm_online": slm_online,
+        "total_articles": final_articles.len(),
+        "fallback_articles": fallback_count,
+        "expansion_used_fallback": exp_trace.used_fallback,
+        "feeds_succeeded": crawl_result.feeds_succeeded,
+        "feeds_failed": crawl_result.feeds_failed,
+        "total_fetched": crawl_result.total_fetched,
+        "total_unique": crawl_result.total_unique,
+    });
+    tr.write_result(
+        "summary.json",
+        &serde_json::to_string_pretty(&summary).unwrap_or_default(),
+    );
+
+    tr.log("INFO", "run finished");
+    println!("Run finished. Trace files:");
+    println!("  source: {}", tr.source_dir.display());
+    println!("  result: {}", tr.result_dir.display());
+
     Ok(())
 }
