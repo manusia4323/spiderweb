@@ -1,3 +1,4 @@
+    mod trace;
 mod config;
 mod crawler;
 mod db;

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,6 +64,15 @@ struct CompletionResponse {
     content: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SlmTrace {
+    pub prompt: String,
+    pub raw_text: String,
+    pub duration_ms: u128,
+    pub used_fallback: bool,
+    pub error: Option<String>,
+}
+
 impl SlmClient {
     pub fn new(base_url: &str, timeout_secs: u64) -> Self {
         let client = reqwest::Client::builder()
@@ -88,48 +97,144 @@ impl SlmClient {
             .unwrap_or(false)
     }
 
+    /// Fungsi lama: tetap mengembalikan hasil atau Err.
     pub async fn query_expansion(&self, query: &str) -> Result<QueryExpansion, String> {
-        let prompt = format!(
-            "Expand the user's search query into primary keywords, contextual queries, and negative keywords. Return only valid JSON matching the schema. User query: {query}"
-        );
-        let body = json!({
-            "prompt": prompt,
-            "json_schema": query_expansion_schema(),
-            "temperature": 0.0,
-            "max_tokens": 512,
-        });
-
-        let content = self.complete(body).await?;
-        parse_content(&content)
+        let prompt = build_query_expansion_prompt(query);
+        let raw = self
+            .complete_with_prompt(&prompt, query_expansion_schema(), 256)
+            .await?;
+        parse_content(&raw)
     }
 
+    /// Fungsi lama: tetap mengembalikan hasil atau Err.
     pub async fn news_graph_extract(
         &self,
         title: &str,
         snippet: &str,
     ) -> Result<NewsGraphExtract, String> {
-        let prompt = format!(
-            "Extract entities, affiliations, sectors, stance, scores, and keyword evidence from this news article. Return only valid JSON matching the schema. Judul: {title} | Snippet: {snippet}"
-        );
-        let body = json!({
-            "prompt": prompt,
-            "json_schema": news_graph_extract_schema(),
-            "temperature": 0.0,
-            "max_tokens": 1024,
-        });
+        let prompt = build_news_graph_extract_prompt(title, snippet);
+        let raw = self
+            .complete_with_prompt(&prompt, news_graph_extract_schema(), 1024)
+            .await?;
+        parse_content(&raw)
+    }
 
-        let content = self.complete(body).await?;
-        parse_content(&content)
+    /// Versi transparan untuk eksperimen: selalu mengembalikan hasil + jejak.
+    pub async fn query_expansion_traced(&self, query: &str) -> (QueryExpansion, SlmTrace) {
+        let prompt = build_query_expansion_prompt(query);
+        let start = Instant::now();
+
+        match self
+            .complete_with_prompt(&prompt, query_expansion_schema(), 256)
+            .await
+        {
+            Ok(raw) => {
+                let duration_ms = start.elapsed().as_millis();
+                match parse_content::<QueryExpansion>(&raw) {
+                    Ok(parsed) => (
+                        parsed,
+                        SlmTrace {
+                            prompt,
+                            raw_text: raw,
+                            duration_ms,
+                            used_fallback: false,
+                            error: None,
+                        },
+                    ),
+                    Err(err) => {
+                        tracing::warn!("SLM query_expansion parse failed: {}, using fallback", err);
+                        (
+                            fallback_query_expansion(query),
+                            SlmTrace {
+                                prompt,
+                                raw_text: raw,
+                                duration_ms,
+                                used_fallback: true,
+                                error: Some(err),
+                            },
+                        )
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("SLM query_expansion failed: {}, using fallback", err);
+                (
+                    fallback_query_expansion(query),
+                    SlmTrace {
+                        prompt,
+                        raw_text: String::new(),
+                        duration_ms: start.elapsed().as_millis(),
+                        used_fallback: true,
+                        error: Some(err),
+                    },
+                )
+            }
+        }
+    }
+
+    /// Versi transparan untuk ekstraksi artikel.
+    pub async fn news_graph_extract_traced(
+        &self,
+        title: &str,
+        snippet: &str,
+    ) -> (NewsGraphExtract, SlmTrace) {
+        let prompt = build_news_graph_extract_prompt(title, snippet);
+        let start = Instant::now();
+
+        match self
+            .complete_with_prompt(&prompt, news_graph_extract_schema(), 1024)
+            .await
+        {
+            Ok(raw) => {
+                let duration_ms = start.elapsed().as_millis();
+                match parse_content::<NewsGraphExtract>(&raw) {
+                    Ok(parsed) => (
+                        parsed,
+                        SlmTrace {
+                            prompt,
+                            raw_text: raw,
+                            duration_ms,
+                            used_fallback: false,
+                            error: None,
+                        },
+                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            "SLM news_graph_extract parse failed: {}, using fallback",
+                            err
+                        );
+                        (
+                            fallback_news_graph_extract(title, snippet),
+                            SlmTrace {
+                                prompt,
+                                raw_text: raw,
+                                duration_ms,
+                                used_fallback: true,
+                                error: Some(err),
+                            },
+                        )
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("SLM news_graph_extract failed: {}, using fallback", err);
+                (
+                    fallback_news_graph_extract(title, snippet),
+                    SlmTrace {
+                        prompt,
+                        raw_text: String::new(),
+                        duration_ms: start.elapsed().as_millis(),
+                        used_fallback: true,
+                        error: Some(err),
+                    },
+                )
+            }
+        }
     }
 
     pub async fn query_expansion_or_fallback(&self, query: &str) -> (QueryExpansion, bool) {
-        match self.query_expansion(query).await {
-            Ok(expansion) => (expansion, false),
-            Err(error) => {
-                tracing::warn!("SLM query_expansion failed: {}, using fallback", error);
-                (fallback_query_expansion(query), true)
-            }
-        }
+        let (exp, trace) = self.query_expansion_traced(query).await;
+        (exp, trace.used_fallback)
     }
 
     pub async fn news_graph_extract_or_fallback(
@@ -137,16 +242,25 @@ impl SlmClient {
         title: &str,
         snippet: &str,
     ) -> (NewsGraphExtract, bool) {
-        match self.news_graph_extract(title, snippet).await {
-            Ok(extract) => (extract, false),
-            Err(error) => {
-                tracing::warn!("SLM news_graph_extract failed: {}, using fallback", error);
-                (fallback_news_graph_extract(title, snippet), true)
-            }
-        }
+        let (extract, trace) = self.news_graph_extract_traced(title, snippet).await;
+        (extract, trace.used_fallback)
     }
 
-    async fn complete(&self, body: Value) -> Result<String, String> {
+    async fn complete_with_prompt(
+        &self,
+        prompt: &str,
+        schema: Value,
+        max_tokens: u32,
+    ) -> Result<String, String> {
+        let body = json!({
+            "prompt": prompt,
+            "json_schema": schema,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "stop": ["\n\n", "```"],
+            "repeat_penalty": 1.1,
+        });
+
         let response = self
             .client
             .post(format!("{}/completion", self.base_url))
@@ -256,6 +370,27 @@ fn parse_content<T: for<'de> Deserialize<'de>>(content: &str) -> Result<T, Strin
             }
         }
     }
+}
+
+fn build_query_expansion_prompt(query: &str) -> String {
+    format!(
+        "Kamu adalah mesin query expansion berita. Jawab HANYA JSON sesuai schema.\n\
+         Contoh:\n\
+         Query: \"epstein\"\n\
+         JSON: {{\"primary_keywords\":[\"Jeffrey Epstein\",\"Ghislaine Maxwell\"],\"contextual_queries\":[\"epstein court\",\"epstein indictment\"],\"negative_keywords\":[\"Brian Epstein\",\"Epstein-Barr virus\"]}}\n\
+         Sekarang:\n\
+         Query: \"{query}\"\n\
+         JSON:"
+    )
+}
+
+fn build_news_graph_extract_prompt(title: &str, snippet: &str) -> String {
+    format!(
+        "Kamu adalah mesin ekstraksi graf berita. Jawab HANYA JSON sesuai schema.\n\
+         Judul: {title}\n\
+         Snippet: {snippet}\n\
+         JSON:"
+    )
 }
 
 fn query_expansion_schema() -> Value {

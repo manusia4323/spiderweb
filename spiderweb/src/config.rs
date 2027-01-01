@@ -17,6 +17,9 @@ pub struct AppConfig {
     pub default_edge_threshold: f32,
     pub top_k_edges_per_node: usize,
     pub ttl_cache_secs: i64,
+    pub source_dir: String,
+    pub result_dir: String,
+    pub errors_log_path: String,
 }
 
 impl AppConfig {
@@ -40,6 +43,9 @@ impl AppConfig {
             default_edge_threshold: env_parse("SPIDERWEB_DEFAULT_EDGE_THRESHOLD", 0.55),
             top_k_edges_per_node: env_parse("SPIDERWEB_TOP_K_EDGES_PER_NODE", 3),
             ttl_cache_secs: env_parse("SPIDERWEB_TTL_CACHE_SECS", 1800),
+            source_dir: env_or("SPIDERWEB_SOURCE_DIR", "data/source"),
+            result_dir: env_or("SPIDERWEB_RESULT_DIR", "data/result"),
+            errors_log_path: env_or("SPIDERWEB_ERRORS_LOG_PATH", "data/logs/errors.log"),
         }
     }
 }

@@ -25,6 +25,16 @@ pub struct CrawlResult {
     pub total_unique: usize,
     pub feeds_succeeded: usize,
     pub feeds_failed: usize,
+    pub feed_status: Vec<FeedStatus>, 
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedStatus {
+    pub url: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub duration_ms: u128,
+    pub articles_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -427,23 +437,44 @@ pub async fn crawl(
                 total_unique: 0,
                 feeds_succeeded: 0,
                 feeds_failed: urls.len(),
+                feed_status: Vec::new(),
             };
         }
     };
 
+       let fetch_started = std::time::Instant::now();
     let results = join_all(urls.iter().map(|url| fetch_feed(&client, url))).await;
+    let elapsed_total = fetch_started.elapsed().as_millis();
+
     let mut all_articles = Vec::new();
     let mut feeds_succeeded = 0;
     let mut feeds_failed = 0;
+    let mut feed_status: Vec<FeedStatus> = Vec::new();
+
     for (url, result) in urls.iter().zip(results) {
         match result {
             Ok(articles) => {
                 feeds_succeeded += 1;
+                let count = articles.len();
+                feed_status.push(FeedStatus {
+                    url: url.clone(),
+                    ok: true,
+                    error: None,
+                    duration_ms: elapsed_total / urls.len().max(1) as u128,
+                    articles_count: count,
+                });
                 all_articles.extend(articles);
             }
             Err(error) => {
                 feeds_failed += 1;
                 tracing::warn!(url = %url, %error, "RSS feed fetch failed; continuing");
+                feed_status.push(FeedStatus {
+                    url: url.clone(),
+                    ok: false,
+                    error: Some(error),
+                    duration_ms: elapsed_total / urls.len().max(1) as u128,
+                    articles_count: 0,
+                });
             }
         }
     }
@@ -500,5 +531,6 @@ pub async fn crawl(
         total_unique,
         feeds_succeeded,
         feeds_failed,
+        feed_status,
     }
 }

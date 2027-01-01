@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+.env
+.env.local
