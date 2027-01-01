@@ -37,8 +37,8 @@ struct StaticAssets;
 #[derive(Debug, Deserialize)]
 struct SearchRequest {
     query: String,
-    #[serde(default)]
-    global: bool,
+    #[serde(default, alias = "global")]
+    global_sources: bool,
     #[serde(default)]
     custom_sources: Vec<String>,
     #[serde(default)]
@@ -163,7 +163,7 @@ async fn search_stream(
         .clamp(0.30, 0.95);
     let mut custom_sources = request.custom_sources.clone();
     custom_sources.sort_unstable();
-    let cache_key = cache_key(&query, request.global, &custom_sources);
+    let cache_key = cache_key(&query, request.global_sources, &custom_sources);
 
     let cached = if request.force_refresh {
         None
@@ -244,7 +244,13 @@ async fn run_search(
         return;
     }
 
-    let crawl_result = crawl(&request.query, request.global, &custom_sources, &state.cfg).await;
+    let crawl_result = crawl(
+        &request.query,
+        request.global_sources,
+        &custom_sources,
+        &state.cfg,
+    )
+    .await;
     if crawl_result.feeds_failed > 0 {
         let _ = send_event(
             &tx,
