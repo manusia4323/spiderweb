@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::db::CalibrationRule;
 use crate::slm_client::{Entity, KeywordEvidence};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,8 @@ pub struct GraphNode {
     pub id: String,
     pub kind: String,
     pub label: String,
+    pub sublabel: Option<String>,
+    pub tooltip: String,
     pub radius: f64,
     pub word_count: usize,
     pub keywords: Vec<String>,
@@ -16,8 +18,9 @@ pub struct GraphNode {
     pub timestamp: u64,
     pub media_count: i64,
     pub stance: Option<String>,
-    pub kontribusi_pct: Option<i32>,
-    pub konflik_pct: Option<i32>,
+    pub contribution_pct: Option<i32>,
+    pub conflict_pct: Option<i32>,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,53 +39,18 @@ pub struct GraphState {
     pub total_keywords: usize,
     pub topic_counts: HashMap<String, usize>,
     pub cross_topic_articles: usize,
+    pub contribution_pct: i32,
+    pub conflict_pct: i32,
 }
 
-pub fn jaccard_similarity(set_a: &HashSet<String>, set_b: &HashSet<String>) -> f64 {
-    if set_a.is_empty() && set_b.is_empty() {
-        return 0.0;
-    }
-
-    let intersection = set_a.intersection(set_b).count() as f64;
-    let union = set_a.union(set_b).count() as f64;
-    if union == 0.0 {
-        0.0
-    } else {
-        intersection / union
-    }
+pub fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    let union = a.union(b).count();
+    if union == 0 { 0.0 } else { a.intersection(b).count() as f64 / union as f64 }
 }
 
-pub fn temporal_decay(t_a: i64, t_b: i64, lambda: f64, max_days: f64) -> f64 {
-    let delta_seconds = (t_a as i128 - t_b as i128).unsigned_abs() as f64;
-    let delta_days = delta_seconds / 86_400.0;
-    if delta_days > max_days {
-        return 0.0;
-    }
-    f64::exp(-lambda * delta_days)
-}
-
-#[derive(Debug, Clone)]
-pub struct ArticleNode {
-    pub id: String,
-    pub url_hash: String,
-    pub title: String,
-    pub snippet: String,
-    pub source_domain: String,
-    pub published_at: i64,
-    pub media_count: i64,
-    pub entity_set: HashSet<String>,
-    pub sectors: Vec<String>,
-    pub stance: String,
-    pub kontribusi_pct: i32,
-    pub konflik_pct: i32,
-    pub keyword_evidence: KeywordEvidence,
-    pub slm_json: String,
-}
-
-pub fn combined_score(a: &ArticleNode, b: &ArticleNode, lambda: f64, max_days: f64) -> f64 {
-    let jaccard = jaccard_similarity(&a.entity_set, &b.entity_set);
-    let waktu = temporal_decay(a.published_at, b.published_at, lambda, max_days);
-    0.75 * jaccard + 0.25 * waktu
+pub fn temporal_decay(t_a: i64, t_b: i64) -> f64 {
+    let delta_days = (t_a - t_b).unsigned_abs() as f64 / 86_400.0;
+    if delta_days > 14.0 { 0.0 } else { (-0.15 * delta_days).exp() }
 }
 
 #[derive(Debug, Clone)]
@@ -91,369 +59,165 @@ pub struct ArticleWithSlm {
     pub slm: crate::slm_client::NewsGraphExtract,
 }
 
-/// Remove legal-entity words from the outside of an identifier before matching.
-fn strip_legal_terms(value: &str) -> String {
-    let legal_terms: HashSet<&str> = [
-        "pt", "tbk", "inc", "ltd", "group", "grup", "corp", "co", "llc",
-    ]
-    .into_iter()
-    .collect();
-    let mut words = value
-        .split_whitespace()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-
-    while words.first().is_some_and(|word| {
-        legal_terms.contains(
-            word.trim_matches(|character: char| !character.is_alphanumeric())
-                .to_ascii_lowercase()
-                .as_str(),
-        )
-    }) {
-        words.remove(0);
-    }
-    while words.last().is_some_and(|word| {
-        legal_terms.contains(
-            word.trim_matches(|character: char| !character.is_alphanumeric())
-                .to_ascii_lowercase()
-                .as_str(),
-        )
-    }) {
-        words.pop();
-    }
-    words.join(" ")
+#[derive(Debug, Clone)]
+struct ArticleNode {
+    id: String,
+    title: String,
+    snippet: String,
+    link: String,
+    published_at: i64,
+    media_count: i64,
+    entities: HashSet<String>,
+    sectors: Vec<String>,
+    stance: String,
+    contribution_pct: i32,
+    conflict_pct: i32,
+    keywords: Vec<String>,
+    evidence: KeywordEvidence,
+    affiliations: Vec<(String, String)>,
 }
 
-fn normalized_canonical_id(value: &str) -> String {
-    strip_legal_terms(value)
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| word.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
+fn normalized(value: &str) -> String {
+    value.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-pub fn merge_canonical_ids(entities: &[Entity], threshold: f64) -> Vec<Entity> {
-    let mut merged: Vec<Entity> = Vec::new();
-
+fn merged_entities(entities: &[Entity]) -> Vec<Entity> {
+    let mut merged = Vec::new();
     for entity in entities {
-        let stripped = strip_legal_terms(&entity.canonical_id);
-        let candidate_id = if stripped.is_empty() {
-            entity.canonical_id.clone()
+        let id = normalized(&entity.canonical_id);
+        if let Some(existing) = merged.iter_mut().find(|item: &&mut Entity| jaro_winkler(&normalized(&item.canonical_id), &id) > 0.88) {
+            if entity.display.len() < existing.display.len() { existing.display = entity.display.clone(); }
         } else {
-            stripped
-        };
-        let normalized = normalized_canonical_id(&candidate_id);
-
-        if let Some(existing) = merged.iter_mut().find(|existing| {
-            let existing_normalized = normalized_canonical_id(&existing.canonical_id);
-            jaro_winkler(&existing_normalized, &normalized) > threshold
-        }) {
-            if candidate_id.len() < existing.canonical_id.len() {
-                existing.canonical_id = candidate_id;
-            }
-            if entity.display.len() < existing.display.len() {
-                existing.display = entity.display.clone();
-            }
-        } else {
-            merged.push(Entity {
-                display: entity.display.clone(),
-                canonical_id: candidate_id,
-            });
+            merged.push(Entity { display: entity.display.clone(), canonical_id: id });
         }
     }
-
     merged
 }
 
-fn canonical_entity_id(value: &str, merged: &[Entity], threshold: f64) -> String {
-    let normalized = normalized_canonical_id(value);
-    if let Some(entity) = merged.iter().find(|entity| {
-        let candidate = normalized_canonical_id(&entity.canonical_id);
-        candidate == normalized || jaro_winkler(&candidate, &normalized) > threshold
-    }) {
-        return entity.canonical_id.clone();
-    }
-    if normalized.is_empty() {
-        value.to_ascii_lowercase()
-    } else {
-        normalized
-    }
+fn canonical(value: &str, entities: &[Entity]) -> String {
+    let value = normalized(value);
+    entities.iter().find(|entity| entity.canonical_id == value || jaro_winkler(&entity.canonical_id, &value) > 0.88)
+        .map(|entity| entity.canonical_id.clone()).unwrap_or(value)
 }
 
-fn keyword_list(evidence: &KeywordEvidence) -> Vec<String> {
-    evidence
-        .kontribusi_keywords
-        .iter()
-        .chain(evidence.konflik_keywords.iter())
-        .map(|keyword| keyword.term.clone())
-        .collect()
+fn graph_node(id: &str, kind: &str, label: &str, tooltip: String, radius: f64) -> GraphNode {
+    GraphNode { id: id.to_string(), kind: kind.to_string(), label: label.to_string(), sublabel: None, tooltip, radius, word_count: 0, keywords: vec![], url: None, timestamp: 0, media_count: 0, stance: None, contribution_pct: None, conflict_pct: None, active: true }
 }
 
-fn make_article_node(
-    index: usize,
-    article: &ArticleWithSlm,
-    entity_set: HashSet<String>,
-) -> ArticleNode {
-    let slm_json = serde_json::to_string(&article.slm).unwrap_or_else(|_| "{}".to_string());
-    ArticleNode {
-        id: format!("article_{index}"),
-        url_hash: blake3::hash(article.raw.link.as_bytes())
-            .to_hex()
-            .to_string(),
-        title: article.raw.title.clone(),
-        snippet: article.raw.snippet.clone(),
-        source_domain: article.raw.source_domain.clone(),
-        published_at: article.raw.published_at,
-        media_count: 1,
-        entity_set,
-        sectors: article.slm.sectors.clone(),
-        stance: article.slm.stance.clone(),
-        kontribusi_pct: article.slm.scores.kontribusi_pct,
-        konflik_pct: article.slm.scores.konflik_pct,
-        keyword_evidence: article.slm.keyword_evidence.clone(),
-        slm_json,
-    }
-}
-
-fn topic_for_sector(sector: &str) -> Option<&'static str> {
-    match sector.to_ascii_uppercase().as_str() {
-        "P" => Some("topic_korupsi"),
-        "E" => Some("topic_harga"),
-        "L" => Some("topic_bencana"),
-        // There is no dedicated technology topic in the required fixed topic set.
-        "T" => Some("topic_harga"),
-        _ => None,
-    }
-}
-
-pub fn build_graph(articles: &[ArticleWithSlm], cfg: &AppConfig) -> GraphState {
+pub fn build_graph(
+    query: &str,
+    articles: &[ArticleWithSlm],
+    calibration_rules: &[CalibrationRule],
+    source_tiers: &HashMap<String, f64>,
+    edge_threshold: f32,
+) -> GraphState {
+    let threshold = edge_threshold.clamp(0.30, 0.95) as f64;
     let mut state = GraphState::default();
-    let topic_ids = ["topic_korupsi", "topic_harga", "topic_bencana"];
+    let mut all_entities = Vec::new();
+    for article in articles { all_entities.extend(article.slm.entities.clone()); }
+    let entities = merged_entities(&all_entities);
 
-    state.nodes.push(GraphNode {
-        id: "engine".to_string(),
-        kind: "engine".to_string(),
-        label: "Spiderweb OSINT".to_string(),
-        radius: 30.0,
-        word_count: 0,
-        keywords: Vec::new(),
-        url: None,
-        timestamp: 0,
-        media_count: 0,
-        stance: None,
-        kontribusi_pct: None,
-        konflik_pct: None,
-    });
-
-    for topic_id in topic_ids {
-        state.nodes.push(GraphNode {
-            id: topic_id.to_string(),
-            kind: "topic".to_string(),
-            label: topic_id
-                .strip_prefix("topic_")
-                .unwrap_or(topic_id)
-                .to_string(),
-            radius: 12.0,
-            word_count: 0,
-            keywords: Vec::new(),
-            url: None,
-            timestamp: 0,
-            media_count: 0,
-            stance: None,
-            kontribusi_pct: None,
-            konflik_pct: None,
-        });
-        state.edges.push(GraphEdge {
-            from: "engine".to_string(),
-            to: topic_id.to_string(),
-            weight: 1.0,
-            kind: "engine-topic".to_string(),
-        });
+    let mut hub = graph_node("S/O", "hub", "S/O", format!("Search / Origin: {query}"), 28.0);
+    hub.sublabel = Some(query.to_string());
+    state.nodes.push(hub);
+    for code in ["E", "P", "L", "T"] {
+        state.nodes.push(graph_node(code, "sector", code, sector_tooltip(code), 14.0));
+        state.edges.push(GraphEdge { from: "S/O".into(), to: code.into(), weight: 1.0, kind: "hub-sector".into() });
     }
 
-    let all_entities = articles
-        .iter()
-        .flat_map(|article| article.slm.entities.iter().cloned())
-        .collect::<Vec<_>>();
-    let merged_entities = merge_canonical_ids(&all_entities, cfg.jaro_winkler_threshold);
-
-    let article_nodes = articles
-        .iter()
-        .enumerate()
-        .map(|(index, article)| {
-            let entity_set = article
-                .slm
-                .entities
-                .iter()
-                .map(|entity| {
-                    canonical_entity_id(
-                        &entity.canonical_id,
-                        &merged_entities,
-                        cfg.jaro_winkler_threshold,
-                    )
-                })
-                .collect();
-            make_article_node(index, article, entity_set)
-        })
-        .collect::<Vec<_>>();
-
-    let mut article_article_candidates = Vec::new();
-    for (article_index, article) in article_nodes.iter().enumerate() {
-        let keywords = keyword_list(&article.keyword_evidence);
-        let timestamp = article.published_at.max(0) as u64;
-        state.nodes.push(GraphNode {
-            id: article.id.clone(),
-            kind: "article".to_string(),
-            label: article.title.clone(),
-            radius: 5.0 + (keywords.len() as f64).sqrt() * 3.0,
-            word_count: article
-                .title
-                .split_whitespace()
-                .chain(article.snippet.split_whitespace())
-                .count(),
-            keywords: keywords.clone(),
-            url: Some(articles[article_index].raw.link.clone()),
-            timestamp,
-            media_count: article.media_count,
-            stance: Some(article.stance.clone()),
-            kontribusi_pct: Some(article.kontribusi_pct),
-            konflik_pct: Some(article.konflik_pct),
-        });
-        state.total_keywords += keywords.len();
-
-        for sector in &article.sectors {
-            *state.topic_counts.entry(sector.clone()).or_insert(0) += 1;
-            if let Some(topic_id) = topic_for_sector(sector) {
-                state.edges.push(GraphEdge {
-                    from: topic_id.to_string(),
-                    to: article.id.clone(),
-                    weight: 1.0,
-                    kind: "topic-article".to_string(),
-                });
+    let mut org_ids = HashMap::new();
+    let mut case_ids = HashMap::new();
+    for entity in &entities {
+        let id = format!("ORG-{:03}", org_ids.len() + 1);
+        org_ids.insert(entity.canonical_id.clone(), id.clone());
+        let mut node = graph_node(&id, "org", &entity.display, format!("Organization: {}\nCanonical ID: {}", entity.display, entity.canonical_id), 10.0);
+        node.sublabel = Some(entity.canonical_id.clone());
+        state.nodes.push(node);
+    }
+    for article in articles {
+        for affiliation in &article.slm.affiliations {
+            let key = normalized(&affiliation.to);
+            if !key.is_empty() && !case_ids.contains_key(&key) {
+                let id = format!("CASE-{:03}", case_ids.len() + 1);
+                case_ids.insert(key.clone(), id.clone());
+                state.nodes.push(graph_node(&id, "case", &affiliation.to, format!("Case / affiliation target: {}\nRelation: {}", affiliation.to, affiliation.relation), 10.0));
             }
-        }
-
-        for entity_id in &article.entity_set {
-            let org_node_id = format!("org_{entity_id}");
-            if !state.nodes.iter().any(|node| node.id == org_node_id) {
-                state.nodes.push(GraphNode {
-                    id: org_node_id.clone(),
-                    kind: "org".to_string(),
-                    label: entity_id.clone(),
-                    radius: 8.0,
-                    word_count: 0,
-                    keywords: Vec::new(),
-                    url: None,
-                    timestamp: 0,
-                    media_count: 0,
-                    stance: None,
-                    kontribusi_pct: None,
-                    konflik_pct: None,
-                });
-            }
-            state.edges.push(GraphEdge {
-                from: article.id.clone(),
-                to: org_node_id,
-                weight: 1.0,
-                kind: "article-org".to_string(),
-            });
-        }
-
-        for affiliation in &articles[article_index].slm.affiliations {
-            let case_id = normalized_canonical_id(&affiliation.to);
-            if case_id.is_empty() {
-                continue;
-            }
-            let case_node_id = format!("case_{case_id}");
-            if !state.nodes.iter().any(|node| node.id == case_node_id) {
-                state.nodes.push(GraphNode {
-                    id: case_node_id.clone(),
-                    kind: "case".to_string(),
-                    label: case_id.clone(),
-                    radius: 8.0,
-                    word_count: 0,
-                    keywords: Vec::new(),
-                    url: None,
-                    timestamp: 0,
-                    media_count: 0,
-                    stance: None,
-                    kontribusi_pct: None,
-                    konflik_pct: None,
-                });
-            }
-            state.edges.push(GraphEdge {
-                from: article.id.clone(),
-                to: case_node_id,
-                weight: 1.0,
-                kind: "article-case".to_string(),
-            });
         }
     }
 
+    let mut article_nodes = Vec::new();
+    for (index, article) in articles.iter().enumerate() {
+        let mut contribution = article.slm.scores.contribution_pct.clamp(0, 100);
+        let mut stance = article.slm.stance.to_ascii_uppercase();
+        let title_lower = article.raw.title.to_ascii_lowercase();
+        for rule in calibration_rules {
+            if title_lower.contains(&rule.term.to_ascii_lowercase()) {
+                match rule.polarity.to_ascii_uppercase().as_str() {
+                    "CONTRIBUTION" => { contribution = (contribution + rule.weight_override as i32).clamp(0, 100); stance = "CONTRIBUTION".into(); }
+                    "CONFLICT" => { contribution = (contribution - rule.weight_override as i32).clamp(0, 100); stance = "CONFLICT".into(); }
+                    _ => {}
+                }
+            }
+        }
+        let conflict = 100 - contribution;
+        let entity_set = article.slm.entities.iter().map(|entity| canonical(&entity.canonical_id, &entities)).filter(|id| !id.is_empty()).collect::<HashSet<_>>();
+        let sectors = article.slm.sectors.iter().map(|sector| sector.to_ascii_uppercase()).filter(|sector| matches!(sector.as_str(), "E" | "P" | "L" | "T")).collect::<Vec<_>>();
+        let keywords = article.slm.keyword_evidence.contribution_keywords.iter().chain(article.slm.keyword_evidence.conflict_keywords.iter()).map(|item| item.term.clone()).collect::<Vec<_>>();
+        let affiliations = article.slm.affiliations.iter().map(|item| (normalized(&item.from), normalized(&item.to))).collect();
+        article_nodes.push(ArticleNode { id: format!("N-{:03}", index + 1), title: article.raw.title.clone(), snippet: article.raw.snippet.clone(), link: article.raw.link.clone(), published_at: article.raw.published_at, media_count: article.raw.media_count.max(1), entities: entity_set, sectors, stance, contribution_pct: contribution, conflict_pct: conflict, keywords, evidence: article.slm.keyword_evidence.clone(), affiliations });
+    }
+
+    let mut candidates = Vec::new();
     for left in 0..article_nodes.len() {
-        for right in (left + 1)..article_nodes.len() {
-            let weight = combined_score(
-                &article_nodes[left],
-                &article_nodes[right],
-                cfg.temporal_decay_lambda,
-                cfg.temporal_max_days,
-            );
-            if weight >= f64::from(cfg.default_edge_threshold) {
-                article_article_candidates.push((left, right, weight));
-            }
+        for right in left + 1..article_nodes.len() {
+            let score = 0.75 * jaccard_similarity(&article_nodes[left].entities, &article_nodes[right].entities) + 0.25 * temporal_decay(article_nodes[left].published_at, article_nodes[right].published_at);
+            if score > threshold { candidates.push((left, right, score)); }
         }
     }
-
-    let mut selected_by_node = vec![Vec::<usize>::new(); article_nodes.len()];
-    for node_index in 0..article_nodes.len() {
-        let mut candidates = article_article_candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (left, right, _))| *left == node_index || *right == node_index)
-            .collect::<Vec<_>>();
-        candidates.sort_by(|(_, (_, _, left_weight)), (_, (_, _, right_weight))| {
-            right_weight.total_cmp(left_weight)
-        });
-        selected_by_node[node_index] = candidates
-            .into_iter()
-            .take(cfg.top_k_edges_per_node)
-            .map(|(candidate_index, _)| candidate_index)
-            .collect();
+    let mut selected = HashSet::new();
+    for index in 0..article_nodes.len() {
+        let mut choices = candidates.iter().enumerate().filter(|(_, (left, right, _))| *left == index || *right == index).collect::<Vec<_>>();
+        choices.sort_by(|(_, a), (_, b)| b.2.total_cmp(&a.2));
+        for (candidate, _) in choices.into_iter().take(3) { selected.insert(candidate); }
     }
 
-    for (candidate_index, (left, right, weight)) in
-        article_article_candidates.into_iter().enumerate()
-    {
-        let selected_for_left = selected_by_node[left].contains(&candidate_index);
-        let selected_for_right = selected_by_node[right].contains(&candidate_index);
-        if selected_for_left && selected_for_right {
-            state.edges.push(GraphEdge {
-                from: article_nodes[left].id.clone(),
-                to: article_nodes[right].id.clone(),
-                weight,
-                kind: "article-article".to_string(),
-            });
-        }
+    let mut retained = Vec::new();
+    for (index, article) in article_nodes.iter().enumerate() {
+        let has_sector = !article.sectors.is_empty();
+        let has_org = !article.entities.is_empty() || !article.affiliations.is_empty();
+        let has_article_edge = candidates.iter().enumerate().any(|(candidate, (left, right, _))| (*left == index || *right == index) && selected.contains(&candidate));
+        if has_sector || has_org || has_article_edge { retained.push(index); }
     }
-
-    state.total_articles = articles.len();
-    state.cross_topic_articles = articles
-        .iter()
-        .filter(|article| {
-            article
-                .slm
-                .sectors
-                .iter()
-                .map(|sector| sector.to_ascii_uppercase())
-                .collect::<HashSet<_>>()
-                .len()
-                > 1
-        })
-        .count();
+    let retained_set = retained.iter().copied().collect::<HashSet<_>>();
+    let mut weighted_contribution = 0.0;
+    let mut weighted_conflict = 0.0;
+    for index in retained {
+        let article = &article_nodes[index];
+        let tier = source_tiers.get(&articles[index].raw.source_domain.to_ascii_lowercase()).copied().unwrap_or(0.5);
+        let weight = tier * article.media_count as f64;
+        weighted_contribution += article.contribution_pct as f64 * weight;
+        weighted_conflict += article.conflict_pct as f64 * weight;
+        let mut node = graph_node(&article.id, "article", &format!("N-{:03}", index + 1), format!("{}\n{}", article.title, article.snippet), 8.0 + article.keywords.len() as f64);
+        node.sublabel = Some(article.title.clone()); node.word_count = article.title.split_whitespace().count() + article.snippet.split_whitespace().count(); node.keywords = article.keywords.clone(); node.url = Some(article.link.clone()); node.timestamp = article.published_at.max(0) as u64; node.media_count = article.media_count; node.stance = Some(article.stance.clone()); node.contribution_pct = Some(article.contribution_pct); node.conflict_pct = Some(article.conflict_pct);
+        state.nodes.push(node);
+        for sector in &article.sectors { if let Some(sector_node) = state.nodes.iter_mut().find(|node| node.id == *sector) { sector_node.active = true; } state.topic_counts.entry(sector.clone()).and_modify(|count| *count += 1).or_insert(1); state.edges.push(GraphEdge { from: sector.clone(), to: article.id.clone(), weight: 1.0, kind: "sector-article".into() }); }
+        for entity in &article.entities { if let Some(org) = org_ids.get(entity) { state.edges.push(GraphEdge { from: article.id.clone(), to: org.clone(), weight: 1.0, kind: "article-org".into() }); } }
+        for (_, target) in &article.affiliations { if let Some(case_id) = case_ids.get(target) { state.edges.push(GraphEdge { from: article.id.clone(), to: case_id.clone(), weight: 1.0, kind: "article-case".into() }); } }
+        state.total_keywords += article.keywords.len();
+    }
+    for (candidate, (left, right, score)) in candidates.into_iter().enumerate() {
+        if retained_set.contains(&left) && retained_set.contains(&right) && selected.contains(&candidate) { state.edges.push(GraphEdge { from: article_nodes[left].id.clone(), to: article_nodes[right].id.clone(), weight: score, kind: "article-article".into() }); }
+    }
+    state.total_articles = state.nodes.iter().filter(|node| node.kind == "article").count();
+    state.cross_topic_articles = state.nodes.iter().filter(|node| node.kind == "article" && node.keywords.len() > 1).count();
+    let total = weighted_contribution + weighted_conflict;
+    state.contribution_pct = if total == 0.0 { 50 } else { (weighted_contribution / total * 100.0).round() as i32 };
+    state.conflict_pct = 100 - state.contribution_pct;
     state
 }
 
-pub fn graph_to_json(state: &GraphState) -> String {
-    serde_json::to_string_pretty(state).unwrap_or_else(|_| "{}".into())
+fn sector_tooltip(code: &str) -> String {
+    match code { "E" => "Economy", "P" => "Politics / Policy", "L" => "Land / Environment", "T" => "Technology", _ => "Sector" }.into()
 }
+
+pub fn graph_to_json(state: &GraphState) -> String { serde_json::to_string_pretty(state).unwrap_or_else(|_| "{}".into()) }
