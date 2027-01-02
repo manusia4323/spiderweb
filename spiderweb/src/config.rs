@@ -75,20 +75,23 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 fn env_var(key: &str) -> Option<String> {
-    env::var(key).ok()
+    env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => default,
+    }
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
     env::var(key)
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(key: &str, default: bool) -> bool {
-    env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<bool>().ok())
         .unwrap_or(default)
 }
 
