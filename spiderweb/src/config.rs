@@ -22,6 +22,13 @@ pub struct AppConfig {
     pub default_edge_threshold: f32,
     pub top_k_edges_per_node: usize,
     pub ttl_cache_secs: i64,
+    // New fields from AI-2
+    pub providers_path: String,
+    pub slm_profile: Option<String>,
+    pub slm_api_key: Option<String>,
+    pub slm_local_fallback_url: String,
+    pub auto_approve: bool,
+    pub always_ask: bool,
 }
 
 impl AppConfig {
@@ -52,6 +59,13 @@ impl AppConfig {
             default_edge_threshold: env_parse("SPIDERWEB_DEFAULT_EDGE_THRESHOLD", 0.55),
             top_k_edges_per_node: env_parse("SPIDERWEB_TOP_K_EDGES_PER_NODE", 3),
             ttl_cache_secs: env_parse("SPIDERWEB_TTL_CACHE_SECS", 1800),
+            // New fields from AI-2
+            providers_path: env_or("SPIDERWEB_PROVIDERS_PATH", "data/providers.json"),
+            slm_profile: env_var("SPIDERWEB_SLM_PROFILE"),
+            slm_api_key: env_var("SPIDERWEB_SLM_API_KEY"),
+            slm_local_fallback_url: env_or("SPIDERWEB_SLM_LOCAL_FALLBACK_URL", "http://127.0.0.1:8080/v1"),
+            auto_approve: env_bool("SPIDERWEB_AUTO_APPROVE", false),
+            always_ask: env_bool("SPIDERWEB_ALWAYS_ASK", true),
         }
     }
 }
@@ -60,10 +74,21 @@ fn env_or(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+fn env_var(key: &str) -> Option<String> {
+    env::var(key).ok()
+}
+
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
     env::var(key)
         .ok()
         .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<bool>().ok())
         .unwrap_or(default)
 }
 

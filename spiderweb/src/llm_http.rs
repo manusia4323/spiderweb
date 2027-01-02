@@ -60,15 +60,16 @@ pub struct ProviderFile {
 
 /// Klien HTTP untuk LLM provider
 pub struct LlmHttp {
-    client: reqwest::Client,
-    profile: ProviderProfile,
-    provider_name: String,
-    model: String,
+    pub(crate) client: reqwest::Client,
+    pub(crate) profile: ProviderProfile,
+    pub(crate) provider_name: String,
+    pub(crate) model: String,
+    pub(crate) api_key: String,
 }
 
 impl LlmHttp {
     /// Buat LlmHttp dari profile
-    pub fn from_profile(profile: ProviderProfile) -> Result<Self, String> {
+    pub fn from_profile(mut profile: ProviderProfile) -> Result<Self, String> {
         let timeout = std::time::Duration::from_secs(profile.timeout_secs.max(1));
         let provider_name = profile.provider.clone();
         let model = profile.model.clone();
@@ -78,11 +79,23 @@ impl LlmHttp {
             .build()
             .map_err(|e| format!("failed to build HTTP client: {}", e))?;
 
+        // Determine API key: from env or from profile's api_key_env
+        let api_key = if let Some(ref env_var) = profile.api_key_env {
+            if !env_var.is_empty() {
+                env::var(env_var).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         Ok(Self {
             client,
             profile,
             provider_name,
             model,
+            api_key,
         })
     }
 
@@ -94,6 +107,11 @@ impl LlmHttp {
     /// Dapatkan model yang digunakan
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Set API key secara manual (untuk override dari config)
+    pub fn set_api_key(&mut self, key: String) {
+        self.api_key = key;
     }
 
     /// Kirim request completion ke provider
@@ -108,22 +126,6 @@ impl LlmHttp {
             .trim_end_matches('/')
             .to_string();
         let url = format!("{}/chat/completions", base_url);
-
-        // Dapatkan API key jika ada
-        let api_key = if let Some(ref env_var) = self.profile.api_key_env {
-            if !env_var.is_empty() {
-                env::var(env_var).map_err(|_| {
-                    format!(
-                        "environment variable {} not set",
-                        env_var
-                    )
-                })?
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
 
         // Bangun body request
         let model = if opts.model.is_empty() {
@@ -175,8 +177,8 @@ impl LlmHttp {
             let mut request = self.client.post(&url).json(&body);
 
             // Tambahkan header authorization jika ada API key
-            if !api_key.is_empty() {
-                request = request.header("Authorization", format!("Bearer {}", api_key));
+            if !self.api_key.is_empty() {
+                request = request.header("Authorization", format!("Bearer {}", self.api_key));
             }
 
             // Tambahkan extra headers
@@ -291,26 +293,69 @@ pub fn load_active_profile(path: &str) -> Result<ProviderProfile, String> {
         format!("failed to read provider file {}: {}", path, e)
     })?;
 
+    load_profile_from_content(&content, None, path)
+}
+
+/// Load profile with override support (priority: override > env > active_profile)
+pub fn load_profile_with_override(
+    path: &str,
+    profile_override: Option<&str>,
+) -> Result<ProviderProfile, String> {
+    let content = fs::read_to_string(path).map_err(|e| {
+        format!("failed to read provider file {}: {}", path, e)
+    })?;
+
+    load_profile_from_content(&content, profile_override, path)
+}
+
+fn load_profile_from_content(
+    content: &str,
+    profile_override: Option<&str>,
+    path: &str,
+) -> Result<ProviderProfile, String> {
     let provider_file: ProviderFile = serde_json::from_str(&content).map_err(|e| {
         format!("failed to parse provider file {}: {}", path, e)
     })?;
 
-    // Cek environment variable untuk profile yang aktif
-    let active_profile = env::var("SPIDERWEB_SLM_PROFILE")
-        .unwrap_or_else(|_| provider_file.active_profile);
+    // Prioritas nama profil: override > env SPIDERWEB_SLM_PROFILE > file.active_profile
+    let profile_name = profile_override
+        .map(|s| s.to_string())
+        .or_else(|| env::var("SPIDERWEB_SLM_PROFILE").ok())
+        .unwrap_or_else(|| provider_file.active_profile);
 
     provider_file
         .profiles
-        .get(&active_profile)
+        .get(&profile_name)
         .cloned()
         .ok_or_else(|| {
             let available: Vec<String> = provider_file.profiles.keys().cloned().collect();
             format!(
                 "profile '{}' not found in providers file. Available: {}",
-                active_profile,
+                profile_name,
                 available.join(", ")
             )
         })
+}
+
+/// Build transport from config (uses providers_path and slm_profile from config)
+pub fn build_transport_from_config(cfg: &crate::config::AppConfig) -> Result<LlmHttp, String> {
+    let mut profile = load_profile_with_override(
+        &cfg.providers_path,
+        cfg.slm_profile.as_deref(),
+    )?;
+
+    // If api_key is empty and slm_api_key is set, override it
+    if profile.api_key_env.is_none() || profile.api_key_env.as_ref().map(|s| s.is_empty()).unwrap_or(false) {
+        if let Some(ref api_key) = cfg.slm_api_key {
+            // Set api_key_env to a dummy value so the key is picked up from slm_api_key
+            profile.api_key_env = Some("__CONFIG_API_KEY__".to_string());
+            if let Err(_) = env::var("__CONFIG_API_KEY__") {
+                env::set_var("__CONFIG_API_KEY__", api_key);
+            }
+        }
+    }
+
+    LlmHttp::from_profile(profile)
 }
 
 #[cfg(test)]
@@ -349,8 +394,7 @@ mod tests {
         });
         let template = ResponseTemplate::new(200).set_body_json(&response);
 
-        // Register mock - wiremock 0.6 uses header() matcher differently
-        // We need to match the Authorization header exactly
+        // Register mock
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(template)
@@ -483,22 +527,9 @@ mod tests {
     async fn test_complete_retry_on_500() {
         let server = MockServer::start().await;
 
-        // Use a mock that will respond with 500 then 200
-        // wiremock doesn't support sequential responses easily, so we use a counter approach
+        // Use a mock that will respond with 500
         let error_template = ResponseTemplate::new(500).set_body_json(&json!({"error": {"message": "Internal server error"}}));
-        let success_response = json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "content": "{\"ok\":true}"
-                }
-            }]
-        });
-        let success_template = ResponseTemplate::new(200).set_body_json(&success_response);
 
-        // For retry testing, we need to set up a mock that returns 500 for the first call
-        // Since we can't easily do sequential responses, we'll test with just one 500 response
-        // and verify the error is returned after retries
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(error_template.clone())
@@ -586,5 +617,45 @@ mod tests {
         assert!(err.contains("HTTP 401"), "Error should contain HTTP 401: {}", err);
 
         env::remove_var("TEST_API_KEY");
+    }
+
+    #[test]
+    fn test_load_profile_with_override_priority() {
+        // Create a temp provider file
+        let content = r#"{
+            "active_profile": "local",
+            "profiles": {
+                "local": {
+                    "provider": "local-provider",
+                    "base_url": "http://localhost:8080/v1",
+                    "api_key_env": null,
+                    "model": "local-model",
+                    "extra_headers": {},
+                    "timeout_secs": 60,
+                    "supports_json_schema": true
+                },
+                "remote": {
+                    "provider": "remote-provider",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key_env": "API_KEY",
+                    "model": "remote-model",
+                    "extra_headers": {},
+                    "timeout_secs": 60,
+                    "supports_json_schema": false
+                }
+            }
+        }"#;
+
+        // Without override, uses active_profile
+        let result = load_profile_from_content(content, None, "test.json");
+        assert!(result.is_ok());
+        let profile = result.unwrap();
+        assert_eq!(profile.provider, "local-provider");
+
+        // With override, uses override
+        let result = load_profile_from_content(content, Some("remote"), "test.json");
+        assert!(result.is_ok());
+        let profile = result.unwrap();
+        assert_eq!(profile.provider, "remote-provider");
     }
 }
