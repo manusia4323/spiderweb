@@ -22,6 +22,7 @@ Query → [SLM Query Expansion] → [RSS Crawl] → [Article Extraction] → Has
 | `src/crawler.rs` | RSS crawler dengan deduplikasi SimHash, canonicalization, SSRF protection |
 | `src/db.rs` | Database SQLite untuk penyimpanan artikel dan cache |
 | `src/slm_client.rs` | Client untuk mengkomunikasikan dengan Small Language Model |
+| `src/llm_http.rs` | HTTP client untuk LLM provider (dengan cascade fallback) |
 | `src/trace.rs` | Sistem tracing untuk dokumentasi proses crawling |
 
 ## Fitur Utama
@@ -45,7 +46,19 @@ Query → [SLM Query Expansion] → [RSS Crawl] → [Article Extraction] → Has
 - Analisis nada: KONTRIBUSI, KONFLIK, atau NETRAL
 - Skor kontribusi vs konflik berbasis keyword
 
-### 4. Fallback System
+### 4. AI Cascade System (AI-3)
+Sistem cascade memilih sumber AI dalam urutan:
+
+| Langkah | Sumber | Keterangan |
+|---------|--------|------------|
+| 1 | External | Profil aktif via `build_transport_from_config` |
+| 2 | Local | `slm_local_fallback_url` + model `slm_model` |
+| 3 | Vocab DB | `data/expansion_vocab.json` (hanya untuk query expansion) |
+| 4 | Fallback | `fallback_query_expansion` / `fallback_news_graph_extract` |
+
+Setiap layer mencatat `source` di `SlmTrace`: `"external"`, `"local"`, `"vocab_db"`, atau `"fallback"`.
+
+### 5. Fallback System
 Sistem memiliki fallback comprehensif:
 
 | Komponen | Fallback |
@@ -72,6 +85,7 @@ spiderweb/
 │   └── crawler.rs        # RSS crawler
 ├── data/
 │   ├── fallback_lexicon.json  # Lexikon fallback untuk KONFLIK/KONTRIBUSI
+│   ├── expansion_vocab.json   # Vocab untuk query expansion lookup (AI-3)
 │   ├── source/           # Direktori trace sumber per run
 │   ├── result/           # Direktori hasil per run
 │   └── replay_buffer.jsonl   # Buffer untuk replay
@@ -98,6 +112,14 @@ spiderweb/
 | `SPIDERWEB_CRAWL_TIMEOUT_SECS` | `5` | Timeout fetch RSS feed |
 | `SPIDERWEB_MAX_ARTICLES_PER_QUERY` | `35` | Batas maksimal artikel |
 | `SPIDERWEB_SIMHASH_MAX_HAMMING` | `9` | Threshold deduplikasi SimHash |
+| `SPIDERWEB_PROVIDERS_PATH` | `data/providers.json` | Path file profil LLM provider |
+| `SPIDERWEB_SLM_PROFILE` | `local` | Nama profil aktif (override) |
+| `SPIDERWEB_SLM_API_KEY` | - | API key override |
+| `SPIDERWEB_SLM_LOCAL_FALLBACK_URL` | `http://127.0.0.1:8080/v1` | URL local fallback |
+| `SPIDERWEB_VOCAB_PATH` | `data/expansion_vocab.json` | Path vocab file (AI-3) |
+| `SPIDERWEB_SLM_MODEL` | `qwen2.5-1.5b-instruct` | Model default local |
+| `SPIDERWEB_AUTO_APPROVE` | `false` | Auto-approve mode |
+| `SPIDERWEB_ALWAYS_ASK` | `true` | Always ask konfirmasi |
 
 ## Penggunaan
 
@@ -245,9 +267,12 @@ Proyek menggunakan model **Qwen2.5 0.5B Q8_0** (675MB) yang di-host melalui llam
 │ 2. CHECK SLM HEALTH                                           │
 │    └── /health endpoint llama-server                          │
 │                                                                  │
-│ 3. QUERY EXPANSION                                            │
-│    └── SLM → JSON (fallback jika gagal)                       │
-│    └── Validasi: primary_keywords tidak boleh kosong          │
+│ 3. QUERY EXPANSION (CASCADE AI-3)                             │
+│    └── 1. External (profile aktif)                            │
+│    └── 2. Local fallback (`slm_local_fallback_url`)           │
+│    └── 3. Vocab DB lookup (`expansion_vocab.json`)            │
+│    └── 4. Fallback (query asli)                               │
+│    └── Setiap layer catat `source` di `SlmTrace`              │
 │                                                                  │
 │ 4. RSS CRAWL                                                  │
 │    └── fetch_feed() untuk tiap URL                            │

@@ -29,6 +29,10 @@ pub struct AppConfig {
     pub slm_local_fallback_url: String,
     pub auto_approve: bool,
     pub always_ask: bool,
+    // AI-3: vocab path for expansion lookup
+    pub vocab_path: String,
+    // AI-3: model for local fallback
+    pub slm_model: String,
 }
 
 impl AppConfig {
@@ -66,6 +70,8 @@ impl AppConfig {
             slm_local_fallback_url: env_or("SPIDERWEB_SLM_LOCAL_FALLBACK_URL", "http://127.0.0.1:8080/v1"),
             auto_approve: env_bool("SPIDERWEB_AUTO_APPROVE", false),
             always_ask: env_bool("SPIDERWEB_ALWAYS_ASK", true),
+            vocab_path: env_or("SPIDERWEB_VOCAB_PATH", "data/expansion_vocab.json"),
+            slm_model: env_or("SPIDERWEB_SLM_MODEL", "qwen2.5-1.5b-instruct"),
         }
     }
 }

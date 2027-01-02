@@ -5,12 +5,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{self, FallbackData};
+use crate::llm_http::{self, CompletionOptions, LlmHttp, ProviderProfile};
 
 pub struct SlmClient {
     client: reqwest::Client,
     base_url: String,
     timeout_secs: u64,
     fallback: FallbackData,
+    vocab_path: String,
+    slm_model: String,
+    slm_local_fallback_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,12 +79,30 @@ pub struct SlmTrace {
     pub prompt: String,
     pub raw_text: String,
     pub duration_ms: u128,
-    pub used_fallback: bool,
+    pub source: String,
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct VocabEntry {
+    pub trigger: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub primary: Vec<String>,
+    #[serde(default)]
+    pub contextual: Vec<String>,
+    #[serde(default)]
+    pub negative: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExpansionVocab {
+    pub entries: std::collections::HashMap<String, VocabEntry>,
+}
+
 impl SlmClient {
-    pub fn new(base_url: &str, timeout_secs: u64, fallback_path: &str) -> Self {
+    pub fn new(base_url: &str, timeout_secs: u64, fallback_path: &str, vocab_path: &str, slm_model: &str) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .build()
@@ -91,6 +113,9 @@ impl SlmClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             timeout_secs,
             fallback: config::load_fallback_data(fallback_path),
+            vocab_path: vocab_path.to_string(),
+            slm_model: slm_model.to_string(),
+            slm_local_fallback_url: "http://127.0.0.1:8080/v1".to_string(),
         }
     }
 
@@ -123,57 +148,74 @@ impl SlmClient {
     }
 
     pub async fn query_expansion_traced(&self, query: &str) -> (QueryExpansion, SlmTrace) {
+        self.resolve_query_expansion(query).await
+    }
+
+    pub async fn resolve_query_expansion(&self, query: &str) -> (QueryExpansion, SlmTrace) {
         let prompt = build_query_expansion_prompt(query);
         let start = Instant::now();
 
-        match self
-            .complete_with_prompt(&prompt, query_expansion_schema(), 256)
-            .await
-        {
-            Ok(raw) => {
+        // 1. Try External (active profile via config)
+        match self.try_external_query_expansion(&prompt).await {
+            Ok(result) => {
                 let duration_ms = start.elapsed().as_millis();
-                match parse_content::<QueryExpansion>(&raw)
-                    .and_then(validate_query_expansion)
-                {
-                    Ok(parsed) => (
-                        parsed,
-                        SlmTrace {
-                            prompt,
-                            raw_text: raw,
-                            duration_ms,
-                            used_fallback: false,
-                            error: None,
-                        },
-                    ),
-                    Err(err) => {
-                        tracing::warn!("SLM query_expansion invalid: {}, fallback", err);
-                        (
-                            fallback_query_expansion(query),
-                            SlmTrace {
-                                prompt,
-                                raw_text: raw,
-                                duration_ms,
-                                used_fallback: true,
-                                error: Some(err),
-                            },
-                        )
-                    }
-                }
+                return (result, SlmTrace {
+                    prompt,
+                    raw_text: String::new(),
+                    duration_ms,
+                    source: "external".to_string(),
+                    error: None,
+                });
             }
             Err(err) => {
-                tracing::warn!("SLM query_expansion failed: {}, fallback", err);
-                (
-                    fallback_query_expansion(query),
-                    SlmTrace {
-                        prompt,
-                        raw_text: String::new(),
-                        duration_ms: start.elapsed().as_millis(),
-                        used_fallback: true,
-                        error: Some(err),
-                    },
-                )
+                tracing::warn!("External query_expansion failed: {}, trying local", err);
             }
         }
+
+        // 2. Try Local fallback
+        match self.try_local_query_expansion(&prompt).await {
+            Ok(result) => {
+                let duration_ms = start.elapsed().as_millis();
+                return (result, SlmTrace {
+                    prompt,
+                    raw_text: String::new(),
+                    duration_ms,
+                    source: "local".to_string(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                tracing::warn!("Local query_expansion failed: {}, trying vocab_db", err);
+            }
+        }
+
+        // 3. Try Vocab DB
+        match self.try_vocab_query_expansion(query).await {
+            Ok(result) => {
+                let duration_ms = start.elapsed().as_millis();
+                return (result, SlmTrace {
+                    prompt,
+                    raw_text: String::new(),
+                    duration_ms,
+                    source: "vocab_db".to_string(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                tracing::warn!("Vocab DB query_expansion failed: {}, trying fallback", err);
+            }
+        }
+
+        // 4. Fallback
+        let result = fallback_query_expansion(query);
+        let duration_ms = start.elapsed().as_millis();
+        (result, SlmTrace {
+            prompt,
+            raw_text: String::new(),
+            duration_ms,
+            source: "fallback".to_string(),
+            error: Some("all cascade layers failed".to_string()),
+        })
     }
 
     pub async fn news_graph_extract_traced(
@@ -181,62 +223,62 @@ impl SlmClient {
         title: &str,
         snippet: &str,
     ) -> (NewsGraphExtract, SlmTrace) {
+        self.resolve_news_graph_extract(title, snippet).await
+    }
+
+    pub async fn resolve_news_graph_extract(&self, title: &str, snippet: &str) -> (NewsGraphExtract, SlmTrace) {
         let prompt = build_news_graph_extract_prompt(title, snippet);
         let start = Instant::now();
 
-        match self
-            .complete_with_prompt(&prompt, news_graph_extract_schema(), 768)
-            .await
-        {
-            Ok(raw) => {
+        // 1. Try External (active profile via config)
+        match self.try_external_news_graph(&prompt, title, snippet).await {
+            Ok(result) => {
                 let duration_ms = start.elapsed().as_millis();
-                match parse_content::<NewsGraphExtract>(&raw)
-                    .and_then(validate_news_graph)
-                {
-                    Ok(parsed) => (
-                        parsed,
-                        SlmTrace {
-                            prompt,
-                            raw_text: raw,
-                            duration_ms,
-                            used_fallback: false,
-                            error: None,
-                        },
-                    ),
-                    Err(err) => {
-                        tracing::warn!("SLM news_graph_extract invalid: {}, fallback", err);
-                        (
-                            fallback_news_graph_extract_with_data(title, snippet, &self.fallback),
-                            SlmTrace {
-                                prompt,
-                                raw_text: raw,
-                                duration_ms,
-                                used_fallback: true,
-                                error: Some(err),
-                            },
-                        )
-                    }
-                }
+                return (result, SlmTrace {
+                    prompt,
+                    raw_text: String::new(),
+                    duration_ms,
+                    source: "external".to_string(),
+                    error: None,
+                });
             }
             Err(err) => {
-                tracing::warn!("SLM news_graph_extract failed: {}, fallback", err);
-                (
-                    fallback_news_graph_extract_with_data(title, snippet, &self.fallback),
-                    SlmTrace {
-                        prompt,
-                        raw_text: String::new(),
-                        duration_ms: start.elapsed().as_millis(),
-                        used_fallback: true,
-                        error: Some(err),
-                    },
-                )
+                tracing::warn!("External news_graph_extract failed: {}, trying local", err);
             }
         }
+
+        // 2. Try Local fallback
+        match self.try_local_news_graph(&prompt, title, snippet).await {
+            Ok(result) => {
+                let duration_ms = start.elapsed().as_millis();
+                return (result, SlmTrace {
+                    prompt,
+                    raw_text: String::new(),
+                    duration_ms,
+                    source: "local".to_string(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                tracing::warn!("Local news_graph_extract failed: {}, trying fallback", err);
+            }
+        }
+
+        // 3. Fallback (no vocab_db for news_graph_extract)
+        let result = fallback_news_graph_extract_with_data(title, snippet, &self.fallback);
+        let duration_ms = start.elapsed().as_millis();
+        (result, SlmTrace {
+            prompt,
+            raw_text: String::new(),
+            duration_ms,
+            source: "fallback".to_string(),
+            error: Some("all cascade layers failed".to_string()),
+        })
     }
 
     pub async fn query_expansion_or_fallback(&self, query: &str) -> (QueryExpansion, bool) {
         let (exp, trace) = self.query_expansion_traced(query).await;
-        (exp, trace.used_fallback)
+        (exp, trace.source != "external")
     }
 
     pub async fn news_graph_extract_or_fallback(
@@ -245,7 +287,7 @@ impl SlmClient {
         snippet: &str,
     ) -> (NewsGraphExtract, bool) {
         let (extract, trace) = self.news_graph_extract_traced(title, snippet).await;
-        (extract, trace.used_fallback)
+        (extract, trace.source != "external")
     }
 
     async fn complete_with_prompt(
@@ -275,6 +317,170 @@ impl SlmClient {
             .map_err(|error| format!("SLM returned HTTP error: {error}"))?;
         response.json::<CompletionResponse>().await.map(|value| value.content)
             .map_err(|error| format!("invalid SLM response: {error}"))
+    }
+}
+
+// ─── Cascade Helper Functions ───
+
+impl SlmClient {
+    async fn try_external_query_expansion(&self, prompt: &str) -> Result<QueryExpansion, String> {
+        let http = llm_http::build_transport_from_config(&self.build_config())
+            .map_err(|e| format!("failed to build external transport: {}", e))?;
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 256,
+            json_schema: Some(query_expansion_schema()),
+            stop: vec!["\n\n".to_string(), "```".to_string()],
+        };
+        let raw = http.complete(
+            vec![llm_http::ChatMessage { role: "user".to_string(), content: prompt.to_string() }],
+            opts,
+        ).await.map_err(|e| format!("external request failed: {}", e))?;
+        parse_content::<QueryExpansion>(&raw.raw_response.to_string())
+            .and_then(validate_query_expansion)
+    }
+
+    async fn try_local_query_expansion(&self, prompt: &str) -> Result<QueryExpansion, String> {
+        let profile = ProviderProfile {
+            provider: "local".to_string(),
+            base_url: self.slm_local_fallback_url.clone(),
+            api_key_env: None,
+            model: self.slm_model.clone(),
+            extra_headers: std::collections::HashMap::new(),
+            timeout_secs: self.timeout_secs,
+            supports_json_schema: true,
+        };
+        let http = LlmHttp::from_profile(profile)
+            .map_err(|e| format!("failed to build local transport: {}", e))?;
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 256,
+            json_schema: Some(query_expansion_schema()),
+            stop: vec!["\n\n".to_string(), "```".to_string()],
+        };
+        let raw = http.complete(
+            vec![llm_http::ChatMessage { role: "user".to_string(), content: prompt.to_string() }],
+            opts,
+        ).await.map_err(|e| format!("local request failed: {}", e))?;
+        parse_content::<QueryExpansion>(&raw.raw_response.to_string())
+            .and_then(validate_query_expansion)
+    }
+
+    async fn try_vocab_query_expansion(&self, query: &str) -> Result<QueryExpansion, String> {
+        let content = std::fs::read_to_string(&self.vocab_path)
+            .map_err(|e| format!("failed to read vocab file: {}", e))?;
+        let vocab: ExpansionVocab = serde_json::from_str(&content)
+            .map_err(|e| format!("failed to parse vocab JSON: {}", e))?;
+
+        let query_lower = query.to_lowercase();
+        let query_tokens: Vec<&str> = query_lower.split_whitespace().collect();
+
+        let mut primary: Vec<String> = Vec::new();
+        let mut contextual: Vec<String> = Vec::new();
+        let mut negative: Vec<String> = Vec::new();
+
+        for entry in vocab.entries.values() {
+            let trigger_lower = entry.trigger.to_lowercase();
+            let aliases_lower: Vec<String> = entry.aliases.iter().map(|a| a.to_lowercase()).collect();
+
+            let mut matched = false;
+            if query_tokens.iter().any(|t| t == &trigger_lower) {
+                matched = true;
+            } else if query_tokens.iter().any(|t| aliases_lower.iter().any(|a| t == a)) {
+                matched = true;
+            } else if query_tokens.iter().any(|t| t.contains(&trigger_lower) || aliases_lower.iter().any(|a| t.contains(a))) {
+                matched = true;
+            }
+
+            if matched {
+                primary.extend(entry.primary.clone());
+                contextual.extend(entry.contextual.clone());
+                negative.extend(entry.negative.clone());
+            }
+        }
+
+        let exp = QueryExpansion { primary_keywords: primary, contextual_queries: contextual, negative_keywords: negative };
+        validate_query_expansion(exp).map_err(|e| e.into())
+    }
+
+    async fn try_external_news_graph(&self, prompt: &str, _title: &str, _snippet: &str) -> Result<NewsGraphExtract, String> {
+        let http = llm_http::build_transport_from_config(&self.build_config())
+            .map_err(|e| format!("failed to build external transport: {}", e))?;
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 768,
+            json_schema: Some(news_graph_extract_schema()),
+            stop: vec!["\n\n".to_string(), "```".to_string()],
+        };
+        let raw = http.complete(
+            vec![llm_http::ChatMessage { role: "user".to_string(), content: prompt.to_string() }],
+            opts,
+        ).await.map_err(|e| format!("external request failed: {}", e))?;
+        parse_content::<NewsGraphExtract>(&raw.raw_response.to_string())
+            .and_then(validate_news_graph)
+    }
+
+    async fn try_local_news_graph(&self, prompt: &str, _title: &str, _snippet: &str) -> Result<NewsGraphExtract, String> {
+        let profile = ProviderProfile {
+            provider: "local".to_string(),
+            base_url: self.slm_local_fallback_url.clone(),
+            api_key_env: None,
+            model: self.slm_model.clone(),
+            extra_headers: std::collections::HashMap::new(),
+            timeout_secs: self.timeout_secs,
+            supports_json_schema: true,
+        };
+        let http = LlmHttp::from_profile(profile)
+            .map_err(|e| format!("failed to build local transport: {}", e))?;
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 768,
+            json_schema: Some(news_graph_extract_schema()),
+            stop: vec!["\n\n".to_string(), "```".to_string()],
+        };
+        let raw = http.complete(
+            vec![llm_http::ChatMessage { role: "user".to_string(), content: prompt.to_string() }],
+            opts,
+        ).await.map_err(|e| format!("local request failed: {}", e))?;
+        parse_content::<NewsGraphExtract>(&raw.raw_response.to_string())
+            .and_then(validate_news_graph)
+    }
+
+    fn build_config(&self) -> crate::config::AppConfig {
+        crate::config::AppConfig {
+            providers_path: "data/providers.json".to_string(),
+            slm_profile: None,
+            slm_api_key: None,
+            slm_local_fallback_url: self.slm_local_fallback_url.clone(),
+            auto_approve: false,
+            always_ask: true,
+            vocab_path: self.vocab_path.clone(),
+            slm_model: self.slm_model.clone(),
+            // Fill other required fields with defaults
+            bind_addr: "0.0.0.0:3000".to_string(),
+            sqlite_path: "data/spiderweb.db".to_string(),
+            replay_buffer_path: "data/replay_buffer.jsonl".to_string(),
+            errors_log_path: "data/logs/errors.log".to_string(),
+            source_dir: "data/source".to_string(),
+            result_dir: "data/result".to_string(),
+            fallback_lexicon_path: "data/fallback_lexicon.json".to_string(),
+            slm_base_url: self.base_url.clone(),
+            slm_max_concurrency: 3,
+            slm_timeout_secs: self.timeout_secs,
+            crawl_timeout_secs: 5,
+            max_articles_per_query: 35,
+            simhash_max_hamming: 9,
+            jaro_winkler_threshold: 0.88,
+            temporal_decay_lambda: 0.15,
+            temporal_max_days: 14.0,
+            default_edge_threshold: 0.55,
+            top_k_edges_per_node: 3,
+            ttl_cache_secs: 1800,
+        }
     }
 }
 

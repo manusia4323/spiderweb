@@ -59,6 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     &cfg.slm_base_url,
     cfg.slm_timeout_secs,
     &cfg.fallback_lexicon_path,
+    &cfg.vocab_path,
+    &cfg.slm_model,
 );
     let slm_online = slm.check_health().await;
     println!("SLM health: {}\n", slm_online);
@@ -80,7 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let expansion_json = json!({
         "query": query,
-        "used_fallback": exp_trace.used_fallback,
+        "source": exp_trace.source,
         "duration_ms": exp_trace.duration_ms,
         "error": exp_trace.error,
         "parsed": expansion,
@@ -91,14 +93,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     tr.log(
-        if exp_trace.used_fallback { "WARN" } else { "INFO" },
+        if exp_trace.source != "external" { "WARN" } else { "INFO" },
         &format!(
-            "query_expansion done fallback={} duration_ms={} error={:?}",
-            exp_trace.used_fallback, exp_trace.duration_ms, exp_trace.error
+            "query_expansion done source={} duration_ms={} error={:?}",
+            exp_trace.source, exp_trace.duration_ms, exp_trace.error
         ),
     );
 
-    println!("Query expansion (fallback={}):", exp_trace.used_fallback);
+    let is_fallback = exp_trace.source != "external";
+    println!("Query expansion (source={}, fallback={}):", exp_trace.source, is_fallback);
     println!("{}\n", serde_json::to_string_pretty(&expansion)?);
 
     // ── 2. Crawl ──
@@ -186,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "article_id": article_id,
             "title": raw.title,
             "link": raw.link,
-            "used_fallback": trc.used_fallback,
+            "source": trc.source,
             "duration_ms": trc.duration_ms,
             "error": trc.error,
             "parsed": extract,
@@ -197,32 +200,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &serde_json::to_string_pretty(&trace_json).unwrap_or_default(),
         );
 
-        if trc.used_fallback {
+        if trc.source != "external" {
             fallback_count += 1;
             tr.write_article_trace(
                 &article_id,
                 "fallback.txt",
                 &format!(
-                    "used_fallback=true\nerror={:?}\nduration_ms={}\n",
-                    trc.error, trc.duration_ms
+                    "source={}\nerror={:?}\nduration_ms={}\n",
+                    trc.source, trc.error, trc.duration_ms
                 ),
             );
             tr.log(
                 "WARN",
                 &format!(
-                    "{} fallback used: {:?}",
-                    article_id, trc.error
+                    "{} used non-external source: {}",
+                    article_id, trc.source
                 ),
             );
         }
 
+        let _is_fallback = trc.source != "external";
         final_articles.push(json!({
             "id": article_id,
             "title": raw.title,
             "url": raw.link,
             "source_domain": raw.source_domain,
             "published_at": raw.published_at,
-            "used_fallback": trc.used_fallback,
+            "source": trc.source,
             "extract": extract,
         }));
     }
@@ -239,7 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "slm_online": slm_online,
         "total_articles": final_articles.len(),
         "fallback_articles": fallback_count,
-        "expansion_used_fallback": exp_trace.used_fallback,
+        "expansion_source": exp_trace.source,
         "feeds_succeeded": crawl_result.feeds_succeeded,
         "feeds_failed": crawl_result.feeds_failed,
         "total_fetched": crawl_result.total_fetched,
