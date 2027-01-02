@@ -338,7 +338,7 @@ mod tests {
 
         let profile = ProviderProfile {
             provider: "test".into(),
-            base_url: format!("{}/v1", server.uri()),
+            base_url: server.uri(),
             api_key_env: Some("TEST_KEY_AI2".into()),
             model: "test-model".into(),
             extra_headers: HashMap::new(),
@@ -382,7 +382,7 @@ mod tests {
 
         let profile = ProviderProfile {
             provider: "test".into(),
-            base_url: format!("{}/v1", server.uri()),
+            base_url: server.uri(),
             api_key_env: None,
             model: "test-model".into(),
             extra_headers: HashMap::new(),
@@ -420,7 +420,7 @@ mod tests {
 
         let profile = ProviderProfile {
             provider: "test".into(),
-            base_url: format!("{}/v1", server.uri()),
+            base_url: server.uri(),
             api_key_env: None,
             model: "test-model".into(),
             extra_headers: HashMap::new(),
@@ -445,5 +445,211 @@ mod tests {
         assert!(res.is_err());
         let err = res.unwrap_err();
         assert!(err.contains("401"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_complete_with_authorization() {
+        // Setup mock server
+        let server = MockServer::start().await;
+
+        // Set env var for API key BEFORE creating profile
+        env::set_var("TEST_API_KEY", "test-api-key");
+
+        // Create profile
+        let profile = ProviderProfile {
+            provider: "test-provider".to_string(),
+            base_url: server.uri(),
+            api_key_env: Some("TEST_API_KEY".to_string()),
+            model: "test-model".to_string(),
+            extra_headers: HashMap::new(),
+            timeout_secs: 60,
+            supports_json_schema: false,
+        };
+
+        // Mock response
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"ok\":true}"
+                }
+            }]
+        });
+        let template = ResponseTemplate::new(200).set_body_json(&response);
+
+        // Register mock
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+
+        // Create LlmHttp and call complete
+        let llm = LlmHttp::from_profile(profile).unwrap();
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "test".to_string(),
+        }];
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 16,
+            json_schema: None,
+            stop: vec![],
+        };
+
+        let result = llm.complete(messages, opts).await.unwrap();
+
+        assert_eq!(result.content, "{\"ok\":true}");
+        assert_eq!(result.provider, "test-provider");
+        assert_eq!(result.model, "test-model");
+
+        // Clean up
+        env::remove_var("TEST_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn test_complete_with_json_schema_supported() {
+        let server = MockServer::start().await;
+
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"ok\":true}"
+                }
+            }]
+        });
+        let template = ResponseTemplate::new(200).set_body_json(&response);
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+
+        let profile = ProviderProfile {
+            provider: "test".to_string(),
+            base_url: server.uri(),
+            api_key_env: None,
+            model: "test-model".to_string(),
+            extra_headers: HashMap::new(),
+            timeout_secs: 60,
+            supports_json_schema: true,
+        };
+
+        let llm = LlmHttp::from_profile(profile).unwrap();
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        }];
+
+        let json_schema = json!({"type": "object"});
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 16,
+            json_schema: Some(json_schema),
+            stop: vec![],
+        };
+
+        let result = llm.complete(messages, opts).await.unwrap();
+        assert_eq!(result.content, "{\"ok\":true}");
+    }
+
+    #[tokio::test]
+    async fn test_complete_retry_on_500() {
+        let server = MockServer::start().await;
+
+        // Use a mock that will respond with 500
+        let error_template = ResponseTemplate::new(500).set_body_json(&json!({"error": {"message": "Internal server error"}}));
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(error_template.clone())
+            .expect(3) // Expect 3 attempts (initial + 2 retries)
+            .mount(&server)
+            .await;
+
+        let profile = ProviderProfile {
+            provider: "test".to_string(),
+            base_url: server.uri(),
+            api_key_env: None,
+            model: "test-model".to_string(),
+            extra_headers: HashMap::new(),
+            timeout_secs: 60,
+            supports_json_schema: false,
+        };
+
+        let llm = LlmHttp::from_profile(profile).unwrap();
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        }];
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 16,
+            json_schema: None,
+            stop: vec![],
+        };
+
+        let result = llm.complete(messages, opts).await;
+
+        // After 3 retries (all 500), should return error
+        assert!(result.is_err(), "Expected error after 500 retries");
+        let err = result.unwrap_err();
+        assert!(err.contains("Internal server error") || err.contains("unknown error"), "Error message: {}", err);
+    }
+
+    #[tokio::test]
+    async fn test_complete_401_no_retry() {
+        let server = MockServer::start().await;
+
+        let error_response = json!({"error": {"message": "Unauthorized"}});
+        let template = ResponseTemplate::new(401).set_body_json(&error_response);
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(template)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Set env var for wrong API key BEFORE creating profile
+        env::set_var("TEST_API_KEY", "wrong-key");
+        let profile = ProviderProfile {
+            provider: "test".to_string(),
+            base_url: server.uri(),
+            api_key_env: Some("TEST_API_KEY".to_string()),
+            model: "test-model".to_string(),
+            extra_headers: HashMap::new(),
+            timeout_secs: 60,
+            supports_json_schema: false,
+        };
+
+        let llm = LlmHttp::from_profile(profile).unwrap();
+
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        }];
+        let opts = CompletionOptions {
+            model: String::new(),
+            temperature: 0.0,
+            max_tokens: 16,
+            json_schema: None,
+            stop: vec![],
+        };
+
+        let result = llm.complete(messages, opts).await;
+
+        // Cleanup env var at the end
+        let err = result.expect_err("Should have failed with 401");
+
+        // The 401 error from server should contain "HTTP 401"
+        assert!(err.contains("HTTP 401"), "Error should contain HTTP 401: {}", err);
+
+        env::remove_var("TEST_API_KEY");
     }
 }
