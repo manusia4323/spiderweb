@@ -1,0 +1,17 @@
+# Nyalakan LLM saja
+./start.sh llm
+
+# Nyalakan app saja (butuh LLM sudah jalan)
+./start.sh app
+
+# Nyalakan dua-duanya
+./start.sh all
+
+# Cek status
+./start.sh status
+
+# Lihat log
+./start.sh logs
+
+# Matikan semua
+./start.sh stop

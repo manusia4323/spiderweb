@@ -1,11 +1,13 @@
 mod config;
 mod crawler;
 mod db;
+mod llm_http;
 mod slm_client;
 mod trace;
 
 use config::AppConfig;
 use crawler::crawl;
+use llm_http::{load_active_profile, CompletionOptions};
 use serde_json::json;
 use slm_client::SlmClient;
 use std::env;
@@ -20,11 +22,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    // Cek untuk subcommand --test-transport
+    let args: Vec<String> = env::args().collect();
+    if args.len() > 1 && args[1] == "--test-transport" {
+        return test_transport().await;
+    }
+
     // Ambil query dari argumen CLI, fallback ke "jokowi memakan buah"
-    let query = env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let query = args.iter().skip(1).map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
     let query = if query.trim().is_empty() {
         "jokowi memakan buah".to_string()
     } else {
@@ -251,4 +256,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  result: {}", tr.result_dir.display());
 
     Ok(())
+}
+
+/// Test transport subcommand untuk debugging
+async fn test_transport() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Load active profile
+    let profile = load_active_profile("data/providers.json")
+        .map_err(|e| {
+            eprintln!("ERROR: {}", e);
+            std::process::exit(1);
+        })?;
+
+    // 2. Buat LlmHttp dari profile
+    let llm = llm_http::LlmHttp::from_profile(profile)
+        .map_err(|e| {
+            eprintln!("ERROR: {}", e);
+            std::process::exit(1);
+        })?;
+
+    // 3. Buat test prompt
+    let messages = vec![
+        llm_http::ChatMessage {
+            role: "system".to_string(),
+            content: r#"Balas HANYA JSON: {"ok":true}"#.to_string(),
+        },
+        llm_http::ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        },
+    ];
+
+    let opts = CompletionOptions {
+        model: String::new(),
+        temperature: 0.0,
+        max_tokens: 16,
+        json_schema: None,
+        stop: vec![],
+    };
+
+    // 4. Panggil complete
+    match llm.complete(messages, opts).await {
+        Ok(result) => {
+            println!("provider={}, model={}, duration_ms={}, content={}",
+                result.provider,
+                result.model,
+                result.duration_ms,
+                result.content
+            );
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            std::process::exit(1);
+        }
+    }
 }
