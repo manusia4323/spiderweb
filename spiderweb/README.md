@@ -65,7 +65,11 @@ spiderweb/
 │   ├── crawler.rs        # RSS crawler
 │   ├── db.rs             # Database layer
 │   ├── slm_client.rs     # SLM client
-│   └── trace.rs          # Tracing system
+│   ├── llm_http.rs       # HTTP client untuk LLM
+│   ├── graph_engine.rs   # Engine graf berita
+│   ├── state.rs          # State management
+│   ├── trace.rs          # Tracing system
+│   └── crawler.rs        # RSS crawler
 ├── data/
 │   ├── fallback_lexicon.json  # Lexikon fallback untuk KONFLIK/KONTRIBUSI
 │   ├── source/           # Direktori trace sumber per run
@@ -73,7 +77,11 @@ spiderweb/
 │   └── replay_buffer.jsonl   # Buffer untuk replay
 ├── start.sh              # Script penyalaan (llama-server + app)
 ├── start.txt             # Dokumentasi penggunaan start.sh
-└── spiderweb-qwen2.5-0.5b.Q8_0.gguf  # Model LLM
+└── static/               # Frontend static files
+    ├── index.html
+    ├── app.js
+    ├── style.css
+    └── vendor/vis-network.min.js  # Network visualization library
 ```
 
 ## Konfigurasi Lingkungan
@@ -138,6 +146,13 @@ ls spiderweb-qwen2.5-0.5b.Q8_0.gguf
 ./target/release/spiderweb-osint "korupsi Indonesia politik"
 ```
 
+### Test Transport
+
+Untuk debug transport LLM:
+```bash
+./target/release/spiderweb-osint --test-transport
+```
+
 ## Output Trace
 
 Setiap run menghasilkan struktur direktori:
@@ -178,10 +193,10 @@ data/
   "affiliations": [{"from": "...", "to": "...", "relation": "..."}],
   "sectors": ["E", "P", "L", "T"],
   "stance": "KONTRIBUSI|KONFLIK|NETRAL",
-  "scores": {"kontribusi_pct": 0, "konflik_pct": 0},
+  "scores": {"contribution_pct": 0, "conflict_pct": 0},
   "keyword_evidence": {
-    "kontribusi_keywords": [{"term": "...", "score": 0}],
-    "konflik_keywords": [{"term": "...", "score": 0}]
+    "contribution_keywords": [{"term": "...", "score": 0}],
+    "conflict_keywords": [{"term": "...", "score": 0}]
   }
 }
 ```
@@ -209,14 +224,14 @@ Proyek menggunakan model **Qwen2.5 0.5B Q8_0** (675MB) yang di-host melalui llam
 | Crate | Versi | Fungsi |
 |-------|-------|--------|
 | `tokio` | 1.x | Async runtime |
-| `axum` | 0.7 | HTTP server (untuk API health) |
 | `reqwest` | 0.12 | HTTP client |
 | `serde`/`serde_json` | 1.x | Serialisasi JSON |
 | `quick-xml` | 0.36 | Parser XML RSS |
-| `simhash` | 0.3 | Deduplikasi artikel |
 | `rusqlite` | 0.32 | Database SQLite |
 | `blake3` | 1.x | Hash kompresi |
 | `chrono` | 0.4 | Parsing timestamp RSS |
+| `tracing` | 0.1 | Logging |
+| `wiremock` | 0.6 | HTTP mocking untuk test |
 
 ## Arsitektur Alur Kerja
 
@@ -225,7 +240,7 @@ Proyek menggunakan model **Qwen2.5 0.5B Q8_0** (675MB) yang di-host melalui llam
 │                        MAIN WORKFLOW                            │
 ├─────────────────────────────────────────────────────────────────┤
 │ 1. LOAD CONFIG                                                │
-│    └── AppConfig::from_env() - baca environment variables     │
+│    └── AppConfig::from_env() - baca environment variables   │
 │                                                                  │
 │ 2. CHECK SLM HEALTH                                           │
 │    └── /health endpoint llama-server                          │

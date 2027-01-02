@@ -16,6 +16,7 @@ pub struct RawArticle {
     pub published_at: i64,
     pub source_domain: String,
     pub categories: Vec<String>,
+    pub media_count: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +378,7 @@ fn finish_article(
         published_at: parse_timestamp(&article.published),
         source_domain,
         categories: article.categories,
+        media_count: 1,
     });
     Ok(())
 }
@@ -507,7 +509,7 @@ pub async fn crawl(
             title: article.title,
             snippet: article.snippet,
             published_at: article.published_at,
-            media_count: 1,
+            media_count: article.media_count,
             categories: article.categories,
         });
     }
@@ -521,6 +523,7 @@ pub async fn crawl(
             published_at: article.published_at,
             source_domain: article.source_domain,
             categories: article.categories,
+            media_count: article.media_count,
         })
         .collect::<Vec<_>>();
     let total_unique = articles.len();

@@ -45,14 +45,18 @@ pub struct Affiliation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scores {
-    pub kontribusi_pct: i32,
-    pub konflik_pct: i32,
+    #[serde(alias = "kontribusi_pct")]
+    pub contribution_pct: i32,
+    #[serde(alias = "konflik_pct")]
+    pub conflict_pct: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeywordEvidence {
-    pub kontribusi_keywords: Vec<KeywordScore>,
-    pub konflik_keywords: Vec<KeywordScore>,
+    #[serde(alias = "kontribusi_keywords")]
+    pub contribution_keywords: Vec<KeywordScore>,
+    #[serde(alias = "konflik_keywords")]
+    pub conflict_keywords: Vec<KeywordScore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,13 +95,9 @@ impl SlmClient {
     }
 
     pub async fn check_health(&self) -> bool {
-        self.client
-            .get(format!("{}/health", self.base_url))
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            .map(|response| response.status().is_success())
-            .unwrap_or(false)
+        self.client.get(format!("{}/health", self.base_url))
+            .timeout(Duration::from_secs(2)).send().await
+            .map(|response| response.status().is_success()).unwrap_or(false)
     }
 
     pub async fn query_expansion(&self, query: &str) -> Result<QueryExpansion, String> {
@@ -273,22 +273,14 @@ impl SlmClient {
             .map_err(|error| format!("request failed: {error}"))?
             .error_for_status()
             .map_err(|error| format!("SLM returned HTTP error: {error}"))?;
-
-        response
-            .json::<CompletionResponse>()
-            .await
-            .map(|completion| completion.content)
+        response.json::<CompletionResponse>().await.map(|value| value.content)
             .map_err(|error| format!("invalid SLM response: {error}"))
     }
 }
 
 // ─── Fallback ───
 pub fn fallback_query_expansion(query: &str) -> QueryExpansion {
-    QueryExpansion {
-        primary_keywords: vec![query.to_string()],
-        contextual_queries: vec![],
-        negative_keywords: vec![],
-    }
+    QueryExpansion { primary_keywords: vec![query.to_string()], contextual_queries: vec![], negative_keywords: vec![] }
 }
 
 pub fn fallback_news_graph_extract(title: &str, snippet: &str) -> NewsGraphExtract {
@@ -351,12 +343,12 @@ pub fn fallback_news_graph_extract_with_data(
         sectors,
         stance,
         scores: Scores {
-            kontribusi_pct,
-            konflik_pct,
+            contribution_pct: kontribusi_pct,
+            conflict_pct: konflik_pct,
         },
         keyword_evidence: KeywordEvidence {
-            kontribusi_keywords,
-            konflik_keywords,
+            contribution_keywords: kontribusi_keywords,
+            conflict_keywords: konflik_keywords,
         },
     }
 }
@@ -399,30 +391,30 @@ fn validate_news_graph(mut g: NewsGraphExtract) -> Result<NewsGraphExtract, Stri
     g.sectors.sort();
     g.sectors.dedup();
 
-    let k = g.scores.kontribusi_pct.max(0);
-    let c = g.scores.konflik_pct.max(0);
+    let k = g.scores.contribution_pct.max(0);
+    let c = g.scores.conflict_pct.max(0);
     let total = k + c;
     if total <= 0 {
-        g.scores.kontribusi_pct = 50;
-        g.scores.konflik_pct = 50;
+        g.scores.contribution_pct = 50;
+        g.scores.conflict_pct = 50;
     } else if total != 100 {
         let kp = ((k as f64 / total as f64) * 100.0).round() as i32;
-        g.scores.kontribusi_pct = kp;
-        g.scores.konflik_pct = 100 - kp;
+        g.scores.contribution_pct = kp;
+        g.scores.conflict_pct = 100 - kp;
     }
 
-    g.stance = if g.scores.kontribusi_pct > 55 {
+    g.stance = if g.scores.contribution_pct > 55 {
         "KONTRIBUSI".to_string()
-    } else if g.scores.konflik_pct > 55 {
+    } else if g.scores.conflict_pct > 55 {
         "KONFLIK".to_string()
     } else {
         "NETRAL".to_string()
     };
 
-    for kw in g.keyword_evidence.kontribusi_keywords.iter_mut() {
+    for kw in g.keyword_evidence.contribution_keywords.iter_mut() {
         kw.score = kw.score.clamp(1, 100);
     }
-    for kw in g.keyword_evidence.konflik_keywords.iter_mut() {
+    for kw in g.keyword_evidence.conflict_keywords.iter_mut() {
         kw.score = kw.score.clamp(1, 100);
     }
 
@@ -440,133 +432,43 @@ fn validate_news_graph(mut g: NewsGraphExtract) -> Result<NewsGraphExtract, Stri
 }
 
 fn parse_content<T: for<'de> Deserialize<'de>>(content: &str) -> Result<T, String> {
-    match serde_json::from_str(content) {
-        Ok(value) => Ok(value),
-        Err(original_error) => {
-            let start = content.find('{');
-            let end = content.rfind('}');
-            match (start, end) {
-                (Some(start), Some(end)) if start <= end => {
-                    serde_json::from_str(&content[start..=end]).map_err(|error| {
-                        format!(
-                            "invalid JSON content after sanitization: {error} (original: {original_error})"
-                        )
-                    })
-                }
-                _ => Err(format!("invalid JSON content: {original_error}")),
-            }
-        }
-    }
+    if let Ok(value) = serde_json::from_str(content) { return Ok(value); }
+    let start = content.find('{').ok_or_else(|| "SLM response has no JSON object".to_string())?;
+    let end = content.rfind('}').ok_or_else(|| "SLM response has no complete JSON object".to_string())?;
+    if start > end { return Err("SLM response has malformed JSON bounds".to_string()); }
+    serde_json::from_str(&content[start..=end]).map_err(|error| format!("invalid SLM JSON: {error}"))
 }
 
 fn build_query_expansion_prompt(query: &str) -> String {
     format!(
-        "Kamu adalah mesin query expansion berita. Jawab HANYA JSON valid tanpa penjelasan.\n\
-         Contoh:\n\
-         Query: \"epstein\"\n\
-         JSON: {{\"primary_keywords\":[\"Jeffrey Epstein\",\"Ghislaine Maxwell\"],\"contextual_queries\":[\"epstein court\",\"epstein indictment\"],\"negative_keywords\":[\"Brian Epstein\",\"Epstein-Barr virus\"]}}\n\
-         Sekarang:\n\
-         Query: \"{query}\"\n\
-         JSON:"
+        "Kamu adalah mesin query expansion berita. Jawab HANYA JSON valid tanpa penjelasan.\n         Contoh:\n         Query: \"epstein\"\n         JSON: {{\"primary_keywords\":[\"Jeffrey Epstein\",\"Ghislaine Maxwell\"],\"contextual_queries\":[\"epstein court\",\"epstein indictment\"],\"negative_keywords\":[\"Brian Epstein\",\"Epstein-Barr virus\"]}}\n         Sekarang:\n         Query: \"{query}\"\n         JSON:"
     )
 }
 
 fn build_news_graph_extract_prompt(title: &str, snippet: &str) -> String {
     format!(
-        "Kamu adalah mesin ekstraksi graf berita. Jawab HANYA JSON valid tanpa penjelasan.\n\
-         Judul: {title}\n\
-         Snippet: {snippet}\n\
-         JSON:"
+        "Kamu adalah mesin ekstraksi graf berita. Jawab HANYA JSON valid tanpa penjelasan.\n         Judul: {title}\n         Snippet: {snippet}\n         JSON:"
     )
 }
 
 fn query_expansion_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["primary_keywords", "contextual_queries", "negative_keywords"],
-        "properties": {
-            "primary_keywords": { "type": "array", "items": { "type": "string" } },
-            "contextual_queries": { "type": "array", "items": { "type": "string" } },
-            "negative_keywords": { "type": "array", "items": { "type": "string" } }
-        }
-    })
+    json!({ "type": "object", "required": ["primary_keywords", "contextual_queries", "negative_keywords"], "properties": {
+        "primary_keywords": { "type": "array", "items": { "type": "string" } },
+        "contextual_queries": { "type": "array", "items": { "type": "string" } },
+        "negative_keywords": { "type": "array", "items": { "type": "string" } }
+    } })
 }
 
 fn news_graph_extract_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["entities", "affiliations", "sectors", "stance", "scores", "keyword_evidence"],
-        "properties": {
-            "entities": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["display", "canonical_id"],
-                    "properties": {
-                        "display": { "type": "string" },
-                        "canonical_id": { "type": "string" }
-                    }
-                }
-            },
-            "affiliations": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["from", "to", "relation"],
-                    "properties": {
-                        "from": { "type": "string" },
-                        "to": { "type": "string" },
-                        "relation": {
-                            "type": "string",
-                            "enum": ["PEMILIK", "TERAFILIASI", "ANAK_USAHA", "TERLIBAT_DALAM", "MITRA"]
-                        }
-                    }
-                }
-            },
-            "sectors": {
-                "type": "array",
-                "items": { "type": "string", "enum": ["E", "P", "L", "T"] }
-            },
-            "stance": {
-                "type": "string",
-                "enum": ["KONTRIBUSI", "KONFLIK", "NETRAL"]
-            },
-            "scores": {
-                "type": "object",
-                "required": ["kontribusi_pct", "konflik_pct"],
-                "properties": {
-                    "kontribusi_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "konflik_pct": { "type": "integer", "minimum": 0, "maximum": 100 }
-                }
-            },
-            "keyword_evidence": {
-                "type": "object",
-                "required": ["kontribusi_keywords", "konflik_keywords"],
-                "properties": {
-                    "kontribusi_keywords": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["term", "score"],
-                            "properties": {
-                                "term": { "type": "string" },
-                                "score": { "type": "integer", "minimum": 1, "maximum": 100 }
-                            }
-                        }
-                    },
-                    "konflik_keywords": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["term", "score"],
-                            "properties": {
-                                "term": { "type": "string" },
-                                "score": { "type": "integer", "minimum": 1, "maximum": 100 }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
+    json!({ "type": "object", "required": ["entities", "affiliations", "sectors", "stance", "scores", "keyword_evidence"], "properties": {
+        "entities": { "type": "array", "items": { "type": "object", "required": ["display", "canonical_id"], "properties": { "display": { "type": "string" }, "canonical_id": { "type": "string" } } } },
+        "affiliations": { "type": "array", "items": { "type": "object", "required": ["from", "to", "relation"], "properties": { "from": { "type": "string" }, "to": { "type": "string" }, "relation": { "type": "string" } } } },
+        "sectors": { "type": "array", "items": { "type": "string", "enum": ["E", "P", "L", "T"] } },
+        "stance": { "type": "string", "enum": ["KONTRIBUSI", "KONFLIK", "NETRAL"] },
+        "scores": { "type": "object", "required": ["kontribusi_pct", "konflik_pct"], "properties": { "kontribusi_pct": { "type": "integer", "minimum": 0, "maximum": 100 }, "konflik_pct": { "type": "integer", "minimum": 0, "maximum": 100 } } },
+        "keyword_evidence": { "type": "object", "required": ["kontribusi_keywords", "konflik_keywords"], "properties": {
+            "kontribusi_keywords": { "type": "array", "items": { "type": "object", "required": ["term", "score"], "properties": { "term": { "type": "string" }, "score": { "type": "integer", "minimum": 1, "maximum": 100 } } } },
+            "konflik_keywords": { "type": "array", "items": { "type": "object", "required": ["term", "score"], "properties": { "term": { "type": "string" }, "score": { "type": "integer", "minimum": 1, "maximum": 100 } } } }
+        } }
+    } })
 }

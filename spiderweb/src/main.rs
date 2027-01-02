@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(parent)?;
     }
 
-    let db = db::Db::open(&cfg.sqlite_path)?;
+    let _db = db::Db::open(&cfg.sqlite_path)?;
     println!("DB opened at: {}", cfg.sqlite_path);
 
    let slm = SlmClient::new(
